@@ -503,4 +503,74 @@ func TestBotClientDeadlockFreeEndToEnd(t *testing.T) {
 	}
 }
 
+func TestCleanAIPromptOutput(t *testing.T) {
+	raw := "sh-5.1$ latersoo\n/home/latersoo/tes\nsh-5.1$ sh-5.1$\n"
+	got := cleanAIPromptOutput(raw)
+	want := "latersoo\n/home/latersoo/tes"
+	if got != want {
+		t.Fatalf("cleanAIPromptOutput = %q, want %q", got, want)
+	}
+}
+
+func TestHandleAIExecTabNewAndReset(t *testing.T) {
+	setHostOptions(HostOptions{AllowExec: true})
+
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer raw.Close()
+
+		conn := &SafeConn{Conn: raw}
+		// 1. Run with tab: "new"
+		handleAIExec(map[string]interface{}{
+			"action":      "ai_exec",
+			"target_conn": "c-tab-new",
+			"command":     "echo RMTE_TAB_NEW_OK",
+			"tab":         "new",
+		}, conn)
+
+		// 2. Run ai_exec_reset
+		handleAIExecReset("c-tab-new", conn)
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	clientRaw, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer clientRaw.Close()
+
+	var execRes map[string]interface{}
+	var resetRes map[string]interface{}
+	for i := 0; i < 6; i++ {
+		var msg map[string]interface{}
+		if err := clientRaw.ReadJSON(&msg); err != nil {
+			break
+		}
+		switch msg["action"] {
+		case "ai_exec_result":
+			execRes = msg
+		case "ai_exec_reset_result":
+			resetRes = msg
+		}
+		if execRes != nil && resetRes != nil {
+			break
+		}
+	}
+
+	if execRes == nil {
+		t.Fatalf("did not receive ai_exec_result for tab=new")
+	}
+	if stdout, _ := execRes["stdout"].(string); !strings.Contains(stdout, "RMTE_TAB_NEW_OK") {
+		t.Fatalf("expected RMTE_TAB_NEW_OK in stdout, got %q (err=%v)", stdout, execRes["error"])
+	}
+	if resetRes == nil || resetRes["ok"] != true {
+		t.Fatalf("expected ok=true in ai_exec_reset_result, got %+v", resetRes)
+	}
+}
+
 var _ = json.Marshal

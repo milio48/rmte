@@ -79,3 +79,20 @@ func killProcessTree(pid uint32) {
 		syscall.CloseHandle(hProc)
 	}
 }
+
+// killTabProcessGroup terminates any active child process tree associated with tab.
+func killTabProcessGroup(tab *TabSession) {
+	if tab == nil {
+		return
+	}
+	tab.Mutex.Lock()
+	pid := tab.Pid
+	tab.Mutex.Unlock()
+	if pid > 0 {
+		killProcessTree(uint32(pid))
+	}
+	interruptTabProcess(tab)
+	if tab.Cmd != nil && tab.Cmd.Process != nil {
+		_ = tab.Cmd.Process.Kill()
+	}
+}

@@ -23,6 +23,25 @@ type pendingTransfer struct {
 	doneChan  chan struct{}
 	dataChan  chan []byte
 	errChan   chan error
+
+	stageMu sync.Mutex
+	stage   string
+}
+
+func (pt *pendingTransfer) setStage(s string) {
+	pt.stageMu.Lock()
+	pt.stage = s
+	pt.stageMu.Unlock()
+}
+
+func (pt *pendingTransfer) getStage() string {
+	pt.stageMu.Lock()
+	s := pt.stage
+	pt.stageMu.Unlock()
+	if s == "" {
+		return "init"
+	}
+	return s
 }
 
 // BotClient provides a secure, headless viewer client for AI agents (MCP & CLI exec).
@@ -33,19 +52,89 @@ type BotClient struct {
 	name       string
 	nextXferID atomic.Uint32
 
-	execMu sync.Mutex // serializes ExecCommand callers
-	infoMu sync.Mutex // serializes GetInfo callers
-	dirMu  sync.Mutex // serializes ListFiles callers
+	execMu  sync.Mutex // serializes ExecCommand callers
+	infoMu  sync.Mutex // serializes GetInfo callers
+	dirMu   sync.Mutex // serializes ListFiles callers
+	fmMu    sync.Mutex // serializes CreateDir/DeleteFile/RenameFile callers
+	resetMu sync.Mutex // serializes ResetAITab callers
 
-	respMu      sync.Mutex // guards pendingExec, pendingInfo, pendingDir
-	pendingExec chan map[string]interface{}
-	pendingInfo chan map[string]interface{}
-	pendingDir  chan map[string]interface{}
+	respMu       sync.Mutex // guards pendingExec, pendingInfo, pendingDir, pendingFM, pendingReset, resyncSubs
+	pendingExec  chan map[string]interface{}
+	pendingInfo  chan map[string]interface{}
+	pendingDir   chan map[string]interface{}
+	pendingFM    chan map[string]interface{}
+	pendingReset chan map[string]interface{}
+	resyncSeq    uint64
+	resyncSubs   map[uint64]chan struct{}
 
 	xferMu      sync.Mutex
 	pendingXfer map[uint32]*pendingTransfer
 
+	// Optional timeout overrides (0 uses production defaults)
+	opTimeout         time.Duration
+	readTimeout       time.Duration
+	writeReadyTimeout time.Duration
+	writeDoneTimeout  time.Duration
+
 	closed chan struct{}
+}
+
+func (b *BotClient) getOpTimeout() time.Duration {
+	if b.opTimeout > 0 {
+		return b.opTimeout
+	}
+	return 15 * time.Second
+}
+
+func (b *BotClient) getReadTimeout() time.Duration {
+	if b.readTimeout > 0 {
+		return b.readTimeout
+	}
+	return 30 * time.Second
+}
+
+func (b *BotClient) getWriteReadyTimeout() time.Duration {
+	if b.writeReadyTimeout > 0 {
+		return b.writeReadyTimeout
+	}
+	return 15 * time.Second
+}
+
+func (b *BotClient) getWriteDoneTimeout() time.Duration {
+	if b.writeDoneTimeout > 0 {
+		return b.writeDoneTimeout
+	}
+	return 30 * time.Second
+}
+
+func (b *BotClient) subscribeResync() (uint64, chan struct{}) {
+	ch := make(chan struct{}, 2)
+	b.respMu.Lock()
+	b.resyncSeq++
+	id := b.resyncSeq
+	if b.resyncSubs == nil {
+		b.resyncSubs = make(map[uint64]chan struct{})
+	}
+	b.resyncSubs[id] = ch
+	b.respMu.Unlock()
+	return id, ch
+}
+
+func (b *BotClient) unsubscribeResync(id uint64) {
+	b.respMu.Lock()
+	delete(b.resyncSubs, id)
+	b.respMu.Unlock()
+}
+
+func (b *BotClient) notifyResync() {
+	b.respMu.Lock()
+	for _, ch := range b.resyncSubs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	b.respMu.Unlock()
 }
 
 func newBotClient(serverURL, sessionID, password, name string, insecure bool) (*BotClient, error) {
@@ -58,19 +147,23 @@ func newBotClient(serverURL, sessionID, password, name string, insecure bool) (*
 		name = "rmte-bot"
 	}
 
-	conn, err := dialAndAuthViewer(serverURL, sessionID, password, viewerID, name, newCtlChannel(nil, sessionID, false))
-	if err != nil {
-		return nil, fmt.Errorf("relay auth failed: %w", err)
-	}
-
 	bot := &BotClient{
-		conn:        conn,
 		viewerID:    viewerID,
 		sessionID:   sessionID,
 		name:        name,
 		pendingXfer: make(map[uint32]*pendingTransfer),
+		resyncSubs:  make(map[uint64]chan struct{}),
 		closed:      make(chan struct{}),
 	}
+
+	ctl := newCtlChannel(nil, sessionID, false)
+	ctl.onResync = bot.notifyResync
+
+	conn, err := dialAndAuthViewer(serverURL, sessionID, password, viewerID, name, ctl)
+	if err != nil {
+		return nil, fmt.Errorf("relay auth failed: %w", err)
+	}
+	bot.conn = conn
 
 	// Announce bot presence immediately (so host marks bot and updates presence)
 	_ = bot.conn.WriteJSON(map[string]interface{}{
@@ -103,6 +196,7 @@ func (b *BotClient) readLoop() {
 					pt := b.pendingXfer[transferID]
 					b.xferMu.Unlock()
 					if pt != nil && pt.dataChan != nil {
+						pt.setStage("binary_payload_received")
 						select {
 						case pt.dataChan <- plaintext:
 						default:
@@ -149,6 +243,7 @@ func (b *BotClient) readLoop() {
 				pt := b.pendingXfer[tid]
 				b.xferMu.Unlock()
 				if pt != nil && pt.readyChan != nil {
+					pt.setStage("ready_for_data_received")
 					select {
 					case pt.readyChan <- struct{}{}:
 					default:
@@ -161,6 +256,7 @@ func (b *BotClient) readLoop() {
 				pt := b.pendingXfer[tid]
 				b.xferMu.Unlock()
 				if pt != nil && pt.doneChan != nil {
+					pt.setStage("file_saved_received")
 					select {
 					case pt.doneChan <- struct{}{}:
 					default:
@@ -168,11 +264,39 @@ func (b *BotClient) readLoop() {
 				}
 
 			case "read_file_start":
-				// Binary payload on Tab 255 follows shortly
+				tid := ctrlTransferID(msg)
+				b.xferMu.Lock()
+				pt := b.pendingXfer[tid]
+				b.xferMu.Unlock()
+				if pt != nil {
+					pt.setStage("read_file_start_received")
+				}
 
 			case "dir_data":
 				b.respMu.Lock()
 				ch := b.pendingDir
+				b.respMu.Unlock()
+				if ch != nil {
+					select {
+					case ch <- msg:
+					default:
+					}
+				}
+
+			case "dir_created", "file_deleted", "file_renamed":
+				b.respMu.Lock()
+				ch := b.pendingFM
+				b.respMu.Unlock()
+				if ch != nil {
+					select {
+					case ch <- msg:
+					default:
+					}
+				}
+
+			case "ai_exec_reset_result":
+				b.respMu.Lock()
+				ch := b.pendingReset
 				b.respMu.Unlock()
 				if ch != nil {
 					select {
@@ -193,18 +317,25 @@ func (b *BotClient) readLoop() {
 					b.xferMu.Unlock()
 					if pt != nil && pt.errChan != nil {
 						select {
-						case pt.errChan <- fmt.Errorf("%s", errMsg):
+						case pt.errChan <- fmt.Errorf("%s [transfer_id=%d, stage=%s]", errMsg, tid, pt.getStage()):
 						default:
 						}
 					}
 				}
-				// Also notify pending directory listing if active
+				// Also notify pending directory listing or file-manager op if active
 				b.respMu.Lock()
-				ch := b.pendingDir
+				chDir := b.pendingDir
+				chFM := b.pendingFM
 				b.respMu.Unlock()
-				if ch != nil {
+				if chDir != nil {
 					select {
-					case ch <- msg:
+					case chDir <- msg:
+					default:
+					}
+				}
+				if chFM != nil {
+					select {
+					case chFM <- msg:
 					default:
 					}
 				}
@@ -218,6 +349,8 @@ func (b *BotClient) broadcastError(err error) {
 	pExec := b.pendingExec
 	pInfo := b.pendingInfo
 	pDir := b.pendingDir
+	pFM := b.pendingFM
+	pReset := b.pendingReset
 	b.respMu.Unlock()
 
 	if pExec != nil {
@@ -241,6 +374,20 @@ func (b *BotClient) broadcastError(err error) {
 		}
 	}
 
+	if pFM != nil {
+		select {
+		case pFM <- map[string]interface{}{"action": "fm_error", "message": err.Error()}:
+		default:
+		}
+	}
+
+	if pReset != nil {
+		select {
+		case pReset <- map[string]interface{}{"error": err.Error()}:
+		default:
+		}
+	}
+
 	b.xferMu.Lock()
 	for _, pt := range b.pendingXfer {
 		if pt.errChan != nil {
@@ -255,6 +402,11 @@ func (b *BotClient) broadcastError(err error) {
 
 // ExecCommand executes a command on the remote host tab.
 func (b *BotClient) ExecCommand(command string, timeoutSec int, background bool, tabName string) (string, int, error) {
+	return b.ExecCommandInTab(command, timeoutSec, background, tabName, "")
+}
+
+// ExecCommandInTab executes a command on the remote host tab with an optional tab mode ("new" for an isolated ephemeral tab).
+func (b *BotClient) ExecCommandInTab(command string, timeoutSec int, background bool, tabName string, tabMode string) (string, int, error) {
 	b.execMu.Lock()
 	defer b.execMu.Unlock()
 
@@ -263,7 +415,9 @@ func (b *BotClient) ExecCommand(command string, timeoutSec int, background bool,
 	b.pendingExec = ch
 	b.respMu.Unlock()
 
+	resyncID, resyncCh := b.subscribeResync()
 	defer func() {
+		b.unsubscribeResync(resyncID)
 		b.respMu.Lock()
 		b.pendingExec = nil
 		b.respMu.Unlock()
@@ -279,35 +433,52 @@ func (b *BotClient) ExecCommand(command string, timeoutSec int, background bool,
 	if tabName != "" {
 		msg["tab_name"] = tabName
 	}
+	if tabMode != "" {
+		msg["tab"] = tabMode
+	}
 
 	if err := b.conn.WriteJSON(msg); err != nil {
 		return "", 1, fmt.Errorf("failed to send ai_exec: %w", err)
 	}
 
 	waitDuration := time.Duration(timeoutSec+15) * time.Second
-	select {
-	case res := <-ch:
-		exitCode := 0
-		if ec, ok := res["exit_code"].(float64); ok {
-			exitCode = int(ec)
-		}
-		stdout, _ := res["stdout"].(string)
-		errMsg, _ := res["error"].(string)
-		if errMsg != "" && exitCode == 0 {
-			exitCode = 1
-		}
-		if errMsg != "" && stdout == "" {
-			return "", exitCode, fmt.Errorf("%s", errMsg)
-		}
-		if errMsg != "" {
-			return fmt.Sprintf("%s\nError: %s", stdout, errMsg), exitCode, nil
-		}
-		return stdout, exitCode, nil
+	timer := time.NewTimer(waitDuration)
+	defer timer.Stop()
 
-	case <-time.After(waitDuration):
-		return "", 124, fmt.Errorf("ai_exec timed out waiting for host response after %v", waitDuration)
-	case <-b.closed:
-		return "", 1, fmt.Errorf("connection closed while waiting for ai_exec response")
+	resyncRetries := 0
+	for {
+		select {
+		case res := <-ch:
+			exitCode := 0
+			if ec, ok := res["exit_code"].(float64); ok {
+				exitCode = int(ec)
+			}
+			stdout, _ := res["stdout"].(string)
+			errMsg, _ := res["error"].(string)
+			if errMsg != "" && exitCode == 0 {
+				exitCode = 1
+			}
+			if errMsg != "" && stdout == "" {
+				return "", exitCode, fmt.Errorf("%s", errMsg)
+			}
+			if errMsg != "" {
+				return fmt.Sprintf("%s\nError: %s", stdout, errMsg), exitCode, nil
+			}
+			return stdout, exitCode, nil
+
+		case <-resyncCh:
+			if resyncRetries < 1 {
+				resyncRetries++
+				if err := b.conn.WriteJSON(msg); err != nil {
+					return "", 1, fmt.Errorf("failed to resend ai_exec after resync: %w", err)
+				}
+			}
+
+		case <-timer.C:
+			return "", 124, fmt.Errorf("ai_exec timed out waiting for host response after %v", waitDuration)
+		case <-b.closed:
+			return "", 1, fmt.Errorf("connection closed while waiting for ai_exec response")
+		}
 	}
 }
 
@@ -321,30 +492,49 @@ func (b *BotClient) GetInfo() (map[string]interface{}, error) {
 	b.pendingInfo = ch
 	b.respMu.Unlock()
 
+	resyncID, resyncCh := b.subscribeResync()
 	defer func() {
+		b.unsubscribeResync(resyncID)
 		b.respMu.Lock()
 		b.pendingInfo = nil
 		b.respMu.Unlock()
 	}()
 
-	if err := b.conn.WriteJSON(map[string]interface{}{
+	reqMsg := map[string]interface{}{
 		"type":   "control",
 		"action": "ai_get_info",
-	}); err != nil {
+	}
+	if err := b.conn.WriteJSON(reqMsg); err != nil {
 		return nil, fmt.Errorf("failed to send ai_get_info: %w", err)
 	}
 
-	select {
-	case res := <-ch:
-		info, _ := res["info"].(map[string]interface{})
-		if info == nil {
-			info = res
+	timer := time.NewTimer(b.getOpTimeout())
+	defer timer.Stop()
+
+	resyncRetries := 0
+	for {
+		select {
+		case res := <-ch:
+			if errMsg, _ := res["error"].(string); errMsg != "" {
+				return nil, fmt.Errorf("%s", errMsg)
+			}
+			info, _ := res["info"].(map[string]interface{})
+			if info == nil {
+				info = res
+			}
+			return info, nil
+		case <-resyncCh:
+			if resyncRetries < 1 {
+				resyncRetries++
+				if err := b.conn.WriteJSON(reqMsg); err != nil {
+					return nil, fmt.Errorf("failed to resend ai_get_info after resync: %w", err)
+				}
+			}
+		case <-timer.C:
+			return nil, fmt.Errorf("ai_get_info timed out")
+		case <-b.closed:
+			return nil, fmt.Errorf("connection closed")
 		}
-		return info, nil
-	case <-time.After(15 * time.Second):
-		return nil, fmt.Errorf("ai_get_info timed out")
-	case <-b.closed:
-		return nil, fmt.Errorf("connection closed")
 	}
 }
 
@@ -360,30 +550,48 @@ func (b *BotClient) ReadFile(remotePath string) ([]byte, error) {
 	b.pendingXfer[transferID] = pt
 	b.xferMu.Unlock()
 
+	resyncID, resyncCh := b.subscribeResync()
 	defer func() {
+		b.unsubscribeResync(resyncID)
 		b.xferMu.Lock()
 		delete(b.pendingXfer, transferID)
 		b.xferMu.Unlock()
 	}()
 
-	if err := b.conn.WriteJSON(map[string]interface{}{
+	reqMsg := map[string]interface{}{
 		"type":        "control",
 		"action":      "req_read_file",
 		"path":        remotePath,
 		"transfer_id": transferID,
-	}); err != nil {
-		return nil, fmt.Errorf("failed to send req_read_file: %w", err)
 	}
+	pt.setStage("req_read_file_sending")
+	if err := b.conn.WriteJSON(reqMsg); err != nil {
+		return nil, fmt.Errorf("failed to send req_read_file [transfer_id=%d, stage=%s]: %w", transferID, pt.getStage(), err)
+	}
+	pt.setStage("req_read_file_sent")
 
-	select {
-	case data := <-pt.dataChan:
-		return data, nil
-	case err := <-pt.errChan:
-		return nil, err
-	case <-time.After(30 * time.Second):
-		return nil, fmt.Errorf("req_read_file timed out waiting for data")
-	case <-b.closed:
-		return nil, fmt.Errorf("connection closed")
+	timer := time.NewTimer(b.getReadTimeout())
+	defer timer.Stop()
+
+	resyncRetries := 0
+	for {
+		select {
+		case data := <-pt.dataChan:
+			return data, nil
+		case err := <-pt.errChan:
+			return nil, err
+		case <-resyncCh:
+			if resyncRetries < 1 {
+				resyncRetries++
+				if err := b.conn.WriteJSON(reqMsg); err != nil {
+					return nil, fmt.Errorf("failed to resend req_read_file after resync [transfer_id=%d, stage=%s]: %w", transferID, pt.getStage(), err)
+				}
+			}
+		case <-timer.C:
+			return nil, fmt.Errorf("req_read_file timed out waiting for data [transfer_id=%d, stage=%s]", transferID, pt.getStage())
+		case <-b.closed:
+			return nil, fmt.Errorf("connection closed [transfer_id=%d, stage=%s]", transferID, pt.getStage())
+		}
 	}
 }
 
@@ -400,49 +608,77 @@ func (b *BotClient) WriteFile(remotePath string, data []byte) error {
 	b.pendingXfer[transferID] = pt
 	b.xferMu.Unlock()
 
+	resyncID, resyncCh := b.subscribeResync()
 	defer func() {
+		b.unsubscribeResync(resyncID)
 		b.xferMu.Lock()
 		delete(b.pendingXfer, transferID)
 		b.xferMu.Unlock()
 	}()
 
-	if err := b.conn.WriteJSON(map[string]interface{}{
+	reqMsg := map[string]interface{}{
 		"type":        "control",
 		"action":      "prepare_save",
 		"path":        remotePath,
 		"transfer_id": transferID,
-	}); err != nil {
-		return fmt.Errorf("failed to send prepare_save: %w", err)
 	}
+	pt.setStage("prepare_save_sending")
+	if err := b.conn.WriteJSON(reqMsg); err != nil {
+		return fmt.Errorf("failed to send prepare_save [transfer_id=%d, stage=%s]: %w", transferID, pt.getStage(), err)
+	}
+	pt.setStage("prepare_save_sent")
 
-	select {
-	case <-pt.readyChan:
-	case err := <-pt.errChan:
-		return err
-	case <-time.After(15 * time.Second):
-		return fmt.Errorf("prepare_save timed out waiting for host ready signal")
-	case <-b.closed:
-		return fmt.Errorf("connection closed")
+	readyTimer := time.NewTimer(b.getWriteReadyTimeout())
+	resyncRetries := 0
+readyWait:
+	for {
+		select {
+		case <-pt.readyChan:
+			break readyWait
+		case err := <-pt.errChan:
+			readyTimer.Stop()
+			return err
+		case <-resyncCh:
+			if resyncRetries < 1 {
+				resyncRetries++
+				if err := b.conn.WriteJSON(reqMsg); err != nil {
+					readyTimer.Stop()
+					return fmt.Errorf("failed to resend prepare_save after resync [transfer_id=%d, stage=%s]: %w", transferID, pt.getStage(), err)
+				}
+			}
+		case <-readyTimer.C:
+			readyTimer.Stop()
+			return fmt.Errorf("prepare_save timed out waiting for host ready signal [transfer_id=%d, stage=%s]", transferID, pt.getStage())
+		case <-b.closed:
+			readyTimer.Stop()
+			return fmt.Errorf("connection closed [transfer_id=%d, stage=%s]", transferID, pt.getStage())
+		}
 	}
+	readyTimer.Stop()
 
 	payload, err := encryptDataChannel(dirToHost, transferID, data)
 	if err != nil {
-		return fmt.Errorf("failed to encrypt file payload: %w", err)
+		return fmt.Errorf("failed to encrypt file payload [transfer_id=%d, stage=%s]: %w", transferID, pt.getStage(), err)
 	}
 
+	pt.setStage("binary_payload_sending")
 	if err := b.conn.WriteMessage(websocket.BinaryMessage, payload); err != nil {
-		return fmt.Errorf("failed to write data channel payload: %w", err)
+		return fmt.Errorf("failed to write data channel payload [transfer_id=%d, stage=%s]: %w", transferID, pt.getStage(), err)
 	}
+	pt.setStage("binary_payload_sent")
+
+	doneTimer := time.NewTimer(b.getWriteDoneTimeout())
+	defer doneTimer.Stop()
 
 	select {
 	case <-pt.doneChan:
 		return nil
 	case err := <-pt.errChan:
 		return err
-	case <-time.After(30 * time.Second):
-		return fmt.Errorf("write timed out waiting for file_saved confirmation")
+	case <-doneTimer.C:
+		return fmt.Errorf("write timed out waiting for file_saved confirmation [transfer_id=%d, stage=%s]", transferID, pt.getStage())
 	case <-b.closed:
-		return fmt.Errorf("connection closed")
+		return fmt.Errorf("connection closed [transfer_id=%d, stage=%s]", transferID, pt.getStage())
 	}
 }
 
@@ -456,46 +692,193 @@ func (b *BotClient) ListFiles(remotePath string) ([]FileInfoEntry, error) {
 	b.pendingDir = ch
 	b.respMu.Unlock()
 
+	resyncID, resyncCh := b.subscribeResync()
 	defer func() {
+		b.unsubscribeResync(resyncID)
 		b.respMu.Lock()
 		b.pendingDir = nil
 		b.respMu.Unlock()
 	}()
 
-	if err := b.conn.WriteJSON(map[string]interface{}{
+	reqMsg := map[string]interface{}{
 		"type":   "control",
 		"action": "req_dir",
 		"path":   remotePath,
-	}); err != nil {
+	}
+	if err := b.conn.WriteJSON(reqMsg); err != nil {
 		return nil, fmt.Errorf("failed to send req_dir: %w", err)
 	}
 
-	select {
-	case res := <-ch:
-		action, _ := res["action"].(string)
-		if action == "fm_error" {
-			errMsg, _ := res["message"].(string)
-			return nil, fmt.Errorf("%s", errMsg)
-		}
-		rawFiles, _ := res["files"].([]interface{})
-		var entries []FileInfoEntry
-		for _, rf := range rawFiles {
-			if fm, ok := rf.(map[string]interface{}); ok {
-				name, _ := fm["name"].(string)
-				isDir, _ := fm["is_dir"].(bool)
-				sizeVal, _ := fm["size"].(float64)
-				entries = append(entries, FileInfoEntry{
-					Name:  name,
-					IsDir: isDir,
-					Size:  int64(sizeVal),
-				})
+	timer := time.NewTimer(b.getOpTimeout())
+	defer timer.Stop()
+
+	resyncRetries := 0
+	for {
+		select {
+		case res := <-ch:
+			action, _ := res["action"].(string)
+			if action == "fm_error" {
+				errMsg, _ := res["message"].(string)
+				return nil, fmt.Errorf("%s", errMsg)
 			}
+			rawFiles, _ := res["files"].([]interface{})
+			var entries []FileInfoEntry
+			for _, rf := range rawFiles {
+				if fm, ok := rf.(map[string]interface{}); ok {
+					name, _ := fm["name"].(string)
+					isDir, _ := fm["is_dir"].(bool)
+					sizeVal, _ := fm["size"].(float64)
+					entries = append(entries, FileInfoEntry{
+						Name:  name,
+						IsDir: isDir,
+						Size:  int64(sizeVal),
+					})
+				}
+			}
+			return entries, nil
+		case <-resyncCh:
+			if resyncRetries < 1 {
+				resyncRetries++
+				if err := b.conn.WriteJSON(reqMsg); err != nil {
+					return nil, fmt.Errorf("failed to resend req_dir after resync: %w", err)
+				}
+			}
+		case <-timer.C:
+			return nil, fmt.Errorf("req_dir timed out (path=%s)", remotePath)
+		case <-b.closed:
+			return nil, fmt.Errorf("connection closed")
 		}
-		return entries, nil
-	case <-time.After(15 * time.Second):
-		return nil, fmt.Errorf("req_dir timed out")
-	case <-b.closed:
-		return nil, fmt.Errorf("connection closed")
+	}
+}
+
+func (b *BotClient) doFMControlOp(action string, reqMsg map[string]interface{}) error {
+	b.fmMu.Lock()
+	defer b.fmMu.Unlock()
+
+	ch := make(chan map[string]interface{}, 1)
+	b.respMu.Lock()
+	b.pendingFM = ch
+	b.respMu.Unlock()
+
+	resyncID, resyncCh := b.subscribeResync()
+	defer func() {
+		b.unsubscribeResync(resyncID)
+		b.respMu.Lock()
+		b.pendingFM = nil
+		b.respMu.Unlock()
+	}()
+
+	if err := b.conn.WriteJSON(reqMsg); err != nil {
+		return fmt.Errorf("failed to send %s: %w", action, err)
+	}
+
+	timer := time.NewTimer(b.getOpTimeout())
+	defer timer.Stop()
+
+	resyncRetries := 0
+	for {
+		select {
+		case res := <-ch:
+			if act, _ := res["action"].(string); act == "fm_error" {
+				errMsg, _ := res["message"].(string)
+				if errMsg == "" {
+					errMsg = action + " failed"
+				}
+				return fmt.Errorf("%s", errMsg)
+			}
+			return nil
+		case <-resyncCh:
+			if resyncRetries < 1 {
+				resyncRetries++
+				if err := b.conn.WriteJSON(reqMsg); err != nil {
+					return fmt.Errorf("failed to resend %s after resync: %w", action, err)
+				}
+			}
+		case <-timer.C:
+			return fmt.Errorf("%s timed out", action)
+		case <-b.closed:
+			return fmt.Errorf("connection closed")
+		}
+	}
+}
+
+// CreateDir creates a directory (including parent directories) on the remote host.
+func (b *BotClient) CreateDir(remotePath string) error {
+	return b.doFMControlOp("create_dir", map[string]interface{}{
+		"type":   "control",
+		"action": "create_dir",
+		"path":   remotePath,
+	})
+}
+
+// DeleteFile deletes a file or directory on the remote host.
+func (b *BotClient) DeleteFile(remotePath string) error {
+	return b.doFMControlOp("delete_file", map[string]interface{}{
+		"type":   "control",
+		"action": "delete_file",
+		"path":   remotePath,
+	})
+}
+
+// RenameFile renames or moves a file or directory on the remote host.
+func (b *BotClient) RenameFile(oldPath, newPath string) error {
+	return b.doFMControlOp("rename_file", map[string]interface{}{
+		"type":     "control",
+		"action":   "rename_file",
+		"old_path": oldPath,
+		"new_path": newPath,
+	})
+}
+
+// ResetAITab resets the remote host's persistent [AI] tab, terminating any hung command.
+func (b *BotClient) ResetAITab() error {
+	b.resetMu.Lock()
+	defer b.resetMu.Unlock()
+
+	ch := make(chan map[string]interface{}, 1)
+	b.respMu.Lock()
+	b.pendingReset = ch
+	b.respMu.Unlock()
+
+	resyncID, resyncCh := b.subscribeResync()
+	defer func() {
+		b.unsubscribeResync(resyncID)
+		b.respMu.Lock()
+		b.pendingReset = nil
+		b.respMu.Unlock()
+	}()
+
+	reqMsg := map[string]interface{}{
+		"type":   "control",
+		"action": "ai_exec_reset",
+	}
+	if err := b.conn.WriteJSON(reqMsg); err != nil {
+		return fmt.Errorf("failed to send ai_exec_reset: %w", err)
+	}
+
+	timer := time.NewTimer(b.getOpTimeout())
+	defer timer.Stop()
+
+	resyncRetries := 0
+	for {
+		select {
+		case res := <-ch:
+			if errMsg, _ := res["error"].(string); errMsg != "" {
+				return fmt.Errorf("%s", errMsg)
+			}
+			return nil
+		case <-resyncCh:
+			if resyncRetries < 1 {
+				resyncRetries++
+				if err := b.conn.WriteJSON(reqMsg); err != nil {
+					return fmt.Errorf("failed to resend ai_exec_reset after resync: %w", err)
+				}
+			}
+		case <-timer.C:
+			return fmt.Errorf("ai_exec_reset timed out")
+		case <-b.closed:
+			return fmt.Errorf("connection closed")
+		}
 	}
 }
 

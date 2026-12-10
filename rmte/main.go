@@ -288,10 +288,6 @@ func cmdServe() {
 		setupTLSConfig(true)
 	}
 
-	if cfg.Quiet && !isDaemonChild() {
-		runAsDaemon()
-	}
-
 	passSet, bufferSet, idSet, adminPassSet := false, false, false, false
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -306,24 +302,11 @@ func cmdServe() {
 		}
 	})
 
-	resolvedPass, passSource, err := resolveCredential(cfg.Pass, passSet, passFile, "RMTE_PASS", "")
-	if err != nil {
-		fatalf("Error resolving session password: %v", err)
-	}
-	cfg.Pass = resolvedPass
-	cfg.PassSource = passSource
-
 	resolvedID, _, err := resolveCredential(cfg.ID, idSet, "", "RMTE_ID", "")
 	if err != nil {
 		fatalf("Error resolving session ID: %v", err)
 	}
 	cfg.ID = resolvedID
-
-	resolvedAdminPass, _, err := resolveCredential(cfg.AdminPass, adminPassSet, "", "RMTE_ADMIN_PASS", "")
-	if err != nil {
-		fatalf("Error resolving admin password: %v", err)
-	}
-	cfg.AdminPass = resolvedAdminPass
 
 	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
 	switch cfg.Mode {
@@ -331,6 +314,32 @@ func cmdServe() {
 	default:
 		fatalf("Error: invalid --mode=%q (use standalone | hybrid | relay)", cfg.Mode)
 	}
+
+	if !isDaemonChild() {
+		lockID := cfg.ID
+		if cfg.Mode == modeRelay && lockID == "" {
+			lockID = "relay"
+		}
+		exitIfSessionAlreadyRunning(lockID)
+	}
+
+	if cfg.Quiet && !isDaemonChild() {
+		runAsDaemon()
+	}
+
+	resolvedPass, passSource, err := resolveCredential(cfg.Pass, passSet, passFile, "RMTE_PASS", "")
+	if err != nil {
+		fatalf("Error resolving session password: %v", err)
+	}
+	cfg.Pass = resolvedPass
+	cfg.PassSource = passSource
+
+	resolvedAdminPass, _, err := resolveCredential(cfg.AdminPass, adminPassSet, "", "RMTE_ADMIN_PASS", "")
+	if err != nil {
+		fatalf("Error resolving admin password: %v", err)
+	}
+	cfg.AdminPass = resolvedAdminPass
+
 	if cfg.NoWeb && cfg.NoCLI {
 		fatalf("Error: --no-web and --no-cli cannot be used together (no client could connect)")
 	}
@@ -415,6 +424,9 @@ func cmdServe() {
 		if cfg.ID != "" {
 			instanceID = cfg.ID
 		}
+		sessLock := mustAcquireSessionLock(instanceID)
+		defer sessLock.Release()
+
 		pidFile := fmt.Sprintf("rmte-%s.pid", instanceID)
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0644)
 		meta := SessionMeta{
@@ -432,8 +444,8 @@ func cmdServe() {
 		}
 		_ = saveSessionMeta(meta)
 		defer func() {
-			_ = os.Remove(pidFile)
-			removeSessionMeta(instanceID)
+			removeFileIfOwnedByPID(pidFile, os.Getpid())
+			removeSessionMetaIfOwnedByPID(instanceID, os.Getpid())
 		}()
 
 		printBanner(bannerFromServe(&cfg, ""))
@@ -582,6 +594,9 @@ func runShare(args []string) {
 	}
 	if opts.Insecure {
 		setupTLSConfig(true)
+	}
+	if !isDaemonChild() {
+		exitIfSessionAlreadyRunning(opts.ID)
 	}
 	if opts.Quiet && !isDaemonChild() {
 		runAsDaemon()

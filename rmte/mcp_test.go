@@ -202,6 +202,10 @@ func TestMCPToolsList(t *testing.T) {
 		"rmte_download_file": false,
 		"rmte_list_files":    false,
 		"rmte_get_info":      false,
+		"rmte_mkdir":         false,
+		"rmte_delete_file":   false,
+		"rmte_rename_file":   false,
+		"rmte_reset_ai_tab":  false,
 	}
 
 	for _, tool := range toolList {
@@ -281,6 +285,27 @@ func TestMCPToolCallMock(t *testing.T) {
 	}
 	if len(tResult.Content) == 0 || !strings.Contains(tResult.Content[0].Text, "Mock") {
 		t.Fatalf("expected mock result content, got: %+v", tResult)
+	}
+
+	// Verify mock dispatch for newly added tools
+	for _, tc := range []struct {
+		name string
+		args map[string]interface{}
+	}{
+		{"rmte_mkdir", map[string]interface{}{"path": "a/b"}},
+		{"rmte_delete_file", map[string]interface{}{"path": "a/b"}},
+		{"rmte_rename_file", map[string]interface{}{"old_path": "a", "new_path": "b"}},
+		{"rmte_reset_ai_tab", map[string]interface{}{}},
+	} {
+		p, _ := json.Marshal(map[string]interface{}{"name": tc.name, "arguments": tc.args})
+		r := handleMCPRequest(mcpRequest{JSONRPC: "2.0", ID: 6, Method: "tools/call", Params: p}, nil, tools)
+		if r == nil || r.Error != nil {
+			t.Fatalf("%s mock call failed: %+v", tc.name, r)
+		}
+		tr, ok := r.Result.(mcpToolResult)
+		if !ok || tr.IsError || len(tr.Content) == 0 || !strings.Contains(tr.Content[0].Text, "Mock") {
+			t.Fatalf("%s mock result unexpected: %+v", tc.name, r.Result)
+		}
 	}
 }
 

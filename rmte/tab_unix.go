@@ -79,10 +79,13 @@ func startPlatformTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) (
 			return pty.Setsize(ptyFile, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
 		},
 		CloseFn: func() error {
-			ptyFile.Close()
 			if c.Process != nil {
-				c.Process.Kill()
+				if c.Process.Pid > 0 {
+					_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+				}
+				_ = c.Process.Kill()
 			}
+			_ = ptyFile.Close()
 			return nil
 		},
 	}

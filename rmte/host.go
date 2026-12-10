@@ -314,6 +314,13 @@ func runHost(opts HostOptions) {
 		}
 	}
 
+	// The session id is part of the key derivation, so the host picks it.
+	// Acquire per-(binary, sessionID) lock before dialing if an explicit ID was specified.
+	if opts.ID != "" {
+		sessLock := mustAcquireSessionLock(opts.ID)
+		defer sessLock.Release()
+	}
+
 	u, err := url.Parse(opts.DialURL)
 	if err != nil {
 		log.Fatal(err)
@@ -326,7 +333,6 @@ func runHost(opts HostOptions) {
 	conn := &SafeConn{Conn: rawConn}
 	defer conn.Close()
 
-	// The session id is part of the key derivation, so the host picks it.
 	sessionID := opts.ID
 	if sessionID == "" {
 		sessionID = randomSessionID()
@@ -350,6 +356,7 @@ func runHost(opts HostOptions) {
 		"protocol_version": protocolVersion,
 		"preview":          opts.Preview,
 		"buffer":           opts.Buffer,
+		"host_instance_id": getHostInstanceID(),
 	}
 	if opts.InternalToken != "" {
 		auth["internal_token"] = opts.InternalToken
@@ -461,8 +468,8 @@ func runHost(opts HostOptions) {
 	pidFile := fmt.Sprintf("rmte-%s.pid", authResp.SessionID)
 	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0644)
 	defer func() {
-		_ = os.Remove(pidFile)
-		removeSessionMeta(authResp.SessionID)
+		removeFileIfOwnedByPID(pidFile, os.Getpid())
+		removeSessionMetaIfOwnedByPID(authResp.SessionID, os.Getpid())
 	}()
 
 	setHostConn(conn)
@@ -810,48 +817,52 @@ func runHost(opts HostOptions) {
 				case "req_dir":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handleReqDir(reqPath, targetConn, conn)
+					go handleReqDir(reqPath, targetConn, conn)
 
 				case "req_read_file":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handleReqReadFile(reqPath, targetConn, ctrlTransferID(ctrl), conn)
+					go handleReqReadFile(reqPath, targetConn, ctrlTransferID(ctrl), conn)
 
 				case "prepare_save":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), conn)
+					go handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), conn)
 
 				case "prepare_upload":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), conn) // Same logic as save
+					go handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), conn) // Same logic as save
 
 				case "create_file":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handleCreateFile(reqPath, targetConn, conn)
+					go handleCreateFile(reqPath, targetConn, conn)
 
 				case "create_dir":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handleCreateDir(reqPath, targetConn, conn)
+					go handleCreateDir(reqPath, targetConn, conn)
 
 				case "rename_file":
 					oldPath, _ := ctrl["old_path"].(string)
 					newPath, _ := ctrl["new_path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handleRenameFile(oldPath, newPath, targetConn, conn)
+					go handleRenameFile(oldPath, newPath, targetConn, conn)
 
 				case "delete_file":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					handleDeleteFile(reqPath, targetConn, conn)
+					go handleDeleteFile(reqPath, targetConn, conn)
 
 				case "ai_exec":
 					// Commands can run for a minute; never block the read loop
 					// (keystrokes, resizes and file operations of other viewers).
 					go handleAIExec(ctrl, conn)
+
+				case "ai_exec_reset":
+					targetConn, _ := ctrl["target_conn"].(string)
+					go handleAIExecReset(targetConn, conn)
 
 				case "ai_get_info":
 					targetConn, _ := ctrl["target_conn"].(string)
@@ -908,6 +919,7 @@ func reconnectToRelay(opts HostOptions, sessionID string, timeout time.Duration)
 			"preview":          opts.Preview,
 			"session_id":       sessionID,
 			"buffer":           opts.Buffer,
+			"host_instance_id": getHostInstanceID(),
 		}
 		if opts.InternalToken != "" {
 			auth["internal_token"] = opts.InternalToken
@@ -934,6 +946,9 @@ func reconnectToRelay(opts HostOptions, sessionID string, timeout time.Duration)
 
 		if err != nil || authResp.Type != "auth_success" {
 			_ = conn.Close()
+			if err == nil && authResp.Type == "error" && strings.Contains(authResp.Message, "active host") {
+				return nil, fmt.Errorf("relay rejected reconnect: %s", authResp.Message)
+			}
 			continue
 		}
 
@@ -1102,10 +1117,18 @@ func handleReqDir(reqPath, targetConn string, conn *SafeConn) {
 		if err != nil {
 			continue
 		}
+		isDir := e.IsDir()
+		size := info.Size()
+		if e.Type()&os.ModeSymlink != 0 {
+			if targetInfo, statErr := os.Stat(filepath.Join(absPath, e.Name())); statErr == nil {
+				isDir = targetInfo.IsDir()
+				size = targetInfo.Size()
+			}
+		}
 		files = append(files, FileEntry{
 			Name:  e.Name(),
-			IsDir: e.IsDir(),
-			Size:  info.Size(),
+			IsDir: isDir,
+			Size:  size,
 		})
 	}
 
@@ -1133,6 +1156,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
+			"transfer_id": transferID,
 			"message":     err.Error(),
 		})
 		return
@@ -1143,6 +1167,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
+			"transfer_id": transferID,
 			"message":     "access to internal RMTE runtime files is restricted",
 		})
 		return
@@ -1154,6 +1179,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
+			"transfer_id": transferID,
 			"message":     fmt.Sprintf("file not found: %v", err),
 		})
 		return
@@ -1164,6 +1190,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
+			"transfer_id": transferID,
 			"message":     "cannot read a directory as file",
 		})
 		return
@@ -1175,6 +1202,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
+			"transfer_id": transferID,
 			"message":     fmt.Sprintf("file too large: %d bytes (limit: %d bytes)", info.Size(), bufLimit),
 		})
 		return
@@ -1186,6 +1214,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
+			"transfer_id": transferID,
 			"message":     fmt.Sprintf("read error: %v", err),
 		})
 		return
@@ -1209,6 +1238,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
+			"transfer_id": transferID,
 			"message":     "encryption error",
 		})
 		return
@@ -1332,6 +1362,23 @@ func handleDataChannelWrite(transferID uint32, plaintext []byte, conn *SafeConn)
 
 // hostAuthToken is this host's relay auth token, reused on reconnect.
 var hostAuthToken string
+
+var (
+	hostInstanceIDOnce sync.Once
+	hostInstanceIDVal  string
+)
+
+// getHostInstanceID returns a stable random identifier for this host process.
+func getHostInstanceID() string {
+	hostInstanceIDOnce.Do(func() {
+		b := make([]byte, 8)
+		if _, err := io.ReadFull(rand.Reader, b); err != nil {
+			panic("rmte: crypto/rand failed: " + err.Error())
+		}
+		hostInstanceIDVal = hex.EncodeToString(b)
+	})
+	return hostInstanceIDVal
+}
 
 // randomSessionID returns an 8-hex-character session id.
 func randomSessionID() string {

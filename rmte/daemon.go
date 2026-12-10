@@ -91,6 +91,9 @@ func runAsDaemon() {
 				ready = true
 				break
 			}
+			if trimmed == "__RMTE_EXIT_OK__" {
+				os.Exit(0)
+			}
 			fmt.Println(trimmed)
 			continue
 		}

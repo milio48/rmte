@@ -92,7 +92,7 @@ func getMCPToolsList() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "rmte_exec",
-			Description: "Execute a shell command inside the remote host session ([AI] persistent tab or dedicated background tab). Returns stdout, stderr, and remote exit code.",
+			Description: "Execute a shell command inside the remote host session ([AI] persistent tab, an isolated one-shot 'new' tab, or a dedicated background tab). When background is true, it starts the command and returns immediately with no way to fetch output later. Returns stdout, stderr, and remote exit code.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -106,11 +106,15 @@ func getMCPToolsList() []mcpTool {
 					},
 					"background": map[string]interface{}{
 						"type":        "boolean",
-						"description": "If true, runs command in a dedicated background tab (e.g. for long-running servers) and returns immediately",
+						"description": "If true, runs command in a dedicated background tab (e.g. for long-running servers) and returns immediately with no output capture",
+					},
+					"tab": map[string]interface{}{
+						"type":        "string",
+						"description": "Execution tab target: omit or 'ai' for the persistent [AI] tab, or 'new' to run in an isolated one-shot tab that closes after completion",
 					},
 					"tab_name": map[string]interface{}{
 						"type":        "string",
-						"description": "Custom tab title when running in background (e.g. 'DevServer')",
+						"description": "Custom tab title when running in background or 'new' tab (e.g. 'DevServer')",
 					},
 				},
 				"required": []string{"command"},
@@ -241,7 +245,7 @@ func getMCPToolsList() []mcpTool {
 		},
 		{
 			Name:        "rmte_get_info",
-			Description: "Get metadata about the remote host environment (OS, architecture, hostname, working directory, PID, active tabs, permissions).",
+			Description: "Get metadata about the remote host environment (OS, architecture, hostname, working directory, PID, host_instance_id, active tabs, permissions).",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -250,6 +254,88 @@ func getMCPToolsList() []mcpTool {
 				Title:           "Remote System Info",
 				ReadOnlyHint:    boolPtr(true),
 				DestructiveHint: boolPtr(false),
+				OpenWorldHint:   boolPtr(false),
+				IdempotentHint:  boolPtr(true),
+			},
+		},
+		{
+			Name:        "rmte_mkdir",
+			Description: "Create a directory (including missing parent directories) on the remote host.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"path": map[string]interface{}{
+						"type":        "string",
+						"description": "Directory path to create on the remote host",
+					},
+				},
+				"required": []string{"path"},
+			},
+			Annotations: &mcpToolAnnotations{
+				Title:           "Create Remote Directory",
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(false),
+				OpenWorldHint:   boolPtr(false),
+				IdempotentHint:  boolPtr(true),
+			},
+		},
+		{
+			Name:        "rmte_delete_file",
+			Description: "Delete a file or directory (recursively) on the remote host.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"path": map[string]interface{}{
+						"type":        "string",
+						"description": "File or directory path to delete on the remote host",
+					},
+				},
+				"required": []string{"path"},
+			},
+			Annotations: &mcpToolAnnotations{
+				Title:           "Delete Remote File",
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(true),
+				OpenWorldHint:   boolPtr(false),
+				IdempotentHint:  boolPtr(false),
+			},
+		},
+		{
+			Name:        "rmte_rename_file",
+			Description: "Rename or move a file or directory on the remote host.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"old_path": map[string]interface{}{
+						"type":        "string",
+						"description": "Existing file or directory path on the remote host",
+					},
+					"new_path": map[string]interface{}{
+						"type":        "string",
+						"description": "Destination file or directory path on the remote host",
+					},
+				},
+				"required": []string{"old_path", "new_path"},
+			},
+			Annotations: &mcpToolAnnotations{
+				Title:           "Rename Remote File",
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(true),
+				OpenWorldHint:   boolPtr(false),
+				IdempotentHint:  boolPtr(false),
+			},
+		},
+		{
+			Name:        "rmte_reset_ai_tab",
+			Description: "Forcefully reset the remote host's persistent [AI] execution tab, terminating any hung command or poisoned shell state.",
+			InputSchema: map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			},
+			Annotations: &mcpToolAnnotations{
+				Title:           "Reset Remote AI Tab",
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(true),
 				OpenWorldHint:   boolPtr(false),
 				IdempotentHint:  boolPtr(true),
 			},
@@ -330,8 +416,9 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 			background, _ := callParams.Arguments["background"].(bool)
 			tabName, _ := callParams.Arguments["tab_name"].(string)
+			tabMode, _ := callParams.Arguments["tab"].(string)
 
-			stdout, exitCode, err := bot.ExecCommand(command, timeoutSec, background, tabName)
+			stdout, exitCode, err := bot.ExecCommandInTab(command, timeoutSec, background, tabName, tabMode)
 			if err != nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -505,6 +592,94 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Result:  mcpToolText(string(raw), false),
+			}
+
+		case "rmte_mkdir":
+			if bot == nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText("Mock mkdir result for test", false),
+				}
+			}
+			path, _ := callParams.Arguments["path"].(string)
+			if err := bot.CreateDir(path); err != nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText(fmt.Sprintf("Failed to create directory %s: %v", path, err), true),
+				}
+			}
+			return &mcpResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  mcpToolText(fmt.Sprintf("Successfully created directory %s", path), false),
+			}
+
+		case "rmte_delete_file":
+			if bot == nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText("Mock delete result for test", false),
+				}
+			}
+			path, _ := callParams.Arguments["path"].(string)
+			if err := bot.DeleteFile(path); err != nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText(fmt.Sprintf("Failed to delete %s: %v", path, err), true),
+				}
+			}
+			return &mcpResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  mcpToolText(fmt.Sprintf("Successfully deleted %s", path), false),
+			}
+
+		case "rmte_rename_file":
+			if bot == nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText("Mock rename result for test", false),
+				}
+			}
+			oldPath, _ := callParams.Arguments["old_path"].(string)
+			newPath, _ := callParams.Arguments["new_path"].(string)
+			if err := bot.RenameFile(oldPath, newPath); err != nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText(fmt.Sprintf("Failed to rename %s to %s: %v", oldPath, newPath, err), true),
+				}
+			}
+			return &mcpResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  mcpToolText(fmt.Sprintf("Successfully renamed %s to %s", oldPath, newPath), false),
+			}
+
+		case "rmte_reset_ai_tab":
+			if bot == nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText("Mock reset AI tab result for test", false),
+				}
+			}
+			if err := bot.ResetAITab(); err != nil {
+				return &mcpResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  mcpToolText(fmt.Sprintf("Failed to reset AI tab: %v", err), true),
+				}
+			}
+			return &mcpResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  mcpToolText("Successfully reset [AI] tab", false),
 			}
 
 		default:

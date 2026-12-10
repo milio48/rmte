@@ -274,3 +274,91 @@ func TestRelayForwardsOnlySealedViewerControl(t *testing.T) {
 		t.Fatalf("relay should stamp sender route %v, got %v", vResp["conn_id"], msg["target_conn"])
 	}
 }
+
+func TestBotClientResyncRetriesInFlightRequest(t *testing.T) {
+	if err := setupCrypto("resync-secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer raw.Close()
+
+		var authMsg map[string]interface{}
+		if err := raw.ReadJSON(&authMsg); err != nil {
+			return
+		}
+		_ = raw.WriteJSON(map[string]interface{}{
+			"type":       "auth_success",
+			"session_id": "resyncbox",
+		})
+
+		// First host epoch
+		host1 := &SafeConn{Conn: raw, ctl: newCtlChannel(aesGCM, "resyncbox", true)}
+		announceHostEpoch(host1)
+
+		// Second host epoch (simulating host restart/epoch change after bot learned epoch 1)
+		host2 := &SafeConn{Conn: raw, ctl: newCtlChannel(aesGCM, "resyncbox", true)}
+
+		attempts := 0
+		for {
+			_, data, err := raw.ReadMessage()
+			if err != nil {
+				return
+			}
+			// First, check against host1 until we see ai_get_info
+			if attempts == 0 {
+				msg, ok := hostAcceptControl(host1, data)
+				if !ok {
+					continue
+				}
+				if msg["action"] == "ai_get_info" {
+					attempts++
+					// Simulate host restarting right as ai_get_info arrives:
+					// host2 rejects stale epoch and sends ctl_resync with host2's epoch.
+					_, _ = hostAcceptControl(host2, data)
+					continue
+				}
+				continue
+			}
+
+			// Subsequent messages must arrive sealed for host2's epoch!
+			msg, ok := hostAcceptControl(host2, data)
+			if !ok {
+				continue
+			}
+			if msg["action"] == "ai_get_info" {
+				_ = host2.WriteJSON(map[string]interface{}{
+					"type":        "control",
+					"action":      "ai_get_info_result",
+					"target_conn": "bot",
+					"info":        map[string]interface{}{"pid": 42},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	bot, err := newBotClient(wsURL, "resyncbox", "resync-secret", "bot", false)
+	if err != nil {
+		t.Fatalf("newBotClient failed: %v", err)
+	}
+	defer bot.Close()
+
+	// Wait briefly so ctl_hello from host1 completes before GetInfo
+	time.Sleep(100 * time.Millisecond)
+
+	info, err := bot.GetInfo()
+	if err != nil {
+		t.Fatalf("GetInfo failed after ctl_resync: %v", err)
+	}
+	if pid, _ := info["pid"].(float64); pid != 42 {
+		t.Fatalf("expected pid=42 after retry, got %+v", info)
+	}
+}
+

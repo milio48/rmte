@@ -53,6 +53,19 @@ func executeAICommandWindows(tab *TabSession, command string, timeoutSec int) (s
 		return "", 1, fmt.Errorf("failed to start command: %w", err)
 	}
 
+	if c.Process != nil {
+		tab.Mutex.Lock()
+		tab.Pid = c.Process.Pid
+		tab.Mutex.Unlock()
+		defer func() {
+			tab.Mutex.Lock()
+			if tab.Pid == c.Process.Pid {
+				tab.Pid = 0
+			}
+			tab.Mutex.Unlock()
+		}()
+	}
+
 	if timeoutSec <= 0 {
 		timeoutSec = 60
 	}

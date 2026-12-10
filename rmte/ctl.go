@@ -85,9 +85,10 @@ type ctlChannel struct {
 	stream  string
 	seq     uint64
 	epoch   string // host: own stream id; viewer: learned host stream id
-	streams map[string]*ctlStreamState
-	clock   uint64
-	queue   []interface{} // viewer: messages waiting for the host epoch
+	streams  map[string]*ctlStreamState
+	clock    uint64
+	queue    []interface{} // viewer: messages waiting for the host epoch
+	onResync func()
 }
 
 func newCtlChannel(aead cipher.AEAD, sessionID string, isHost bool) *ctlChannel {
@@ -361,7 +362,17 @@ func clientAcceptControl(conn *SafeConn, data []byte) (map[string]interface{}, b
 		return msg, isRelayPlaintextControl(msg)
 	}
 	switch msg["action"] {
-	case ctlHelloAction, ctlResyncAction:
+	case ctlHelloAction:
+		return nil, false
+	case ctlResyncAction:
+		if conn.ctl != nil {
+			conn.ctl.mu.Lock()
+			cb := conn.ctl.onResync
+			conn.ctl.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		}
 		return nil, false
 	}
 	return msg, true

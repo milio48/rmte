@@ -1603,3 +1603,252 @@ func TestChatNoDuplicateDelivery(t *testing.T) {
 		t.Fatalf("DUPLICATE CHAT DETECTED: viewer 2 received chat a second time: %+v", dupMsg)
 	}
 }
+
+func TestServerRejectsDuplicateActiveHostWithDifferentInstanceID(t *testing.T) {
+	origCfg := serverCfg
+	t.Cleanup(func() {
+		serverCfg = origCfg
+		sessionMu.Lock()
+		sessions = make(map[string]*Session)
+		sessionMu.Unlock()
+	})
+
+	serverCfg = &ServeConfig{
+		Mode:    modeHybrid,
+		Port:    0,
+		WebPath: "/",
+		WSPath:  "/ws-rmte",
+	}
+	sessionMu.Lock()
+	sessions = make(map[string]*Session)
+	sessionMu.Unlock()
+
+	s := httptest.NewServer(http.HandlerFunc(handleWS))
+	defer s.Close()
+	wsURL := "ws" + strings.TrimPrefix(s.URL, "http")
+
+	token := generateAuthToken("same-secret")
+
+	// Host 1 connects with host_instance_id = "inst-a"
+	conn1, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("host 1 dial failed: %v", err)
+	}
+	defer conn1.Close()
+
+	_ = conn1.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "dupinst",
+		"auth_token":       token,
+		"protocol_version": protocolVersion,
+		"host_instance_id": "inst-a",
+	})
+	var resp1 map[string]interface{}
+	if err := conn1.ReadJSON(&resp1); err != nil || resp1["type"] != "auth_success" {
+		t.Fatalf("host 1 auth failed: err=%v resp=%+v", err, resp1)
+	}
+	if resp1["host_instance_id"] != "inst-a" {
+		t.Fatalf("expected auth_success host_instance_id=inst-a, got %v", resp1["host_instance_id"])
+	}
+
+	// Host 2 connects with SAME session_id + auth_token, DIFFERENT host_instance_id = "inst-b"
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("host 2 dial failed: %v", err)
+	}
+	defer conn2.Close()
+
+	_ = conn2.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "dupinst",
+		"auth_token":       token,
+		"protocol_version": protocolVersion,
+		"host_instance_id": "inst-b",
+	})
+	var resp2 map[string]interface{}
+	if err := conn2.ReadJSON(&resp2); err != nil {
+		t.Fatalf("host 2 read failed: %v", err)
+	}
+	if resp2["type"] != "error" || !strings.Contains(fmt.Sprint(resp2["message"]), "already has an active host") {
+		t.Fatalf("expected active-host rejection for inst-b, got: %+v", resp2)
+	}
+
+	// Verify Host 1 is still the active host on the session
+	sessionMu.RLock()
+	sess := sessions["dupinst"]
+	sessionMu.RUnlock()
+	if sess == nil || sess.Host == nil || sess.HostInstanceID != "inst-a" {
+		t.Fatalf("expected Host 1 (inst-a) to remain active, got sess=%+v", sess)
+	}
+}
+
+func TestServerAllowsReconnectSameInstanceIDAndGraceResume(t *testing.T) {
+	origCfg := serverCfg
+	origGrace := hostReconnectGracePeriod
+	t.Cleanup(func() {
+		serverCfg = origCfg
+		hostReconnectGracePeriod = origGrace
+		sessionMu.Lock()
+		sessions = make(map[string]*Session)
+		sessionMu.Unlock()
+	})
+
+	serverCfg = &ServeConfig{
+		Mode:    modeHybrid,
+		Port:    0,
+		WebPath: "/",
+		WSPath:  "/ws-rmte",
+	}
+	hostReconnectGracePeriod = 2 * time.Second
+	sessionMu.Lock()
+	sessions = make(map[string]*Session)
+	sessionMu.Unlock()
+
+	s := httptest.NewServer(http.HandlerFunc(handleWS))
+	defer s.Close()
+	wsURL := "ws" + strings.TrimPrefix(s.URL, "http")
+
+	token := generateAuthToken("same-secret")
+
+	// 1. Host 1 connects with inst-a
+	conn1, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("host 1 dial failed: %v", err)
+	}
+	_ = conn1.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "rcinst",
+		"auth_token":       token,
+		"protocol_version": protocolVersion,
+		"host_instance_id": "inst-a",
+	})
+	var resp1 map[string]interface{}
+	if err := conn1.ReadJSON(&resp1); err != nil || resp1["type"] != "auth_success" {
+		t.Fatalf("host 1 auth failed: %v %+v", err, resp1)
+	}
+
+	// 2. Same instance (inst-a) reconnects before old socket closes -> allowed
+	conn1b, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("host 1b dial failed: %v", err)
+	}
+	_ = conn1b.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "rcinst",
+		"auth_token":       token,
+		"protocol_version": protocolVersion,
+		"host_instance_id": "inst-a",
+	})
+	var resp1b map[string]interface{}
+	if err := conn1b.ReadJSON(&resp1b); err != nil || resp1b["type"] != "auth_success" {
+		t.Fatalf("same-instance reconnect failed: %v %+v", err, resp1b)
+	}
+	_ = conn1.Close()
+
+	// 3. Host 1b disconnects (enters grace period: Host == nil)
+	_ = conn1b.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sessionMu.RLock()
+		sess := sessions["rcinst"]
+		sessionMu.RUnlock()
+		if sess != nil {
+			sess.Mutex.RLock()
+			isNil := sess.Host == nil
+			sess.Mutex.RUnlock()
+			if isNil {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 4. New process (inst-b) resumes during offline grace period -> allowed
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("host 2 dial failed: %v", err)
+	}
+	defer conn2.Close()
+	_ = conn2.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "rcinst",
+		"auth_token":       token,
+		"protocol_version": protocolVersion,
+		"host_instance_id": "inst-b",
+	})
+	var resp2 map[string]interface{}
+	if err := conn2.ReadJSON(&resp2); err != nil || resp2["type"] != "auth_success" {
+		t.Fatalf("grace resume with new instance failed: %v %+v", err, resp2)
+	}
+	if resp2["host_instance_id"] != "inst-b" {
+		t.Fatalf("expected updated host_instance_id=inst-b, got %v", resp2["host_instance_id"])
+	}
+}
+
+func TestServerAllowsLegacyV080HostWithoutInstanceID(t *testing.T) {
+	origCfg := serverCfg
+	t.Cleanup(func() {
+		serverCfg = origCfg
+		sessionMu.Lock()
+		sessions = make(map[string]*Session)
+		sessionMu.Unlock()
+	})
+
+	serverCfg = &ServeConfig{
+		Mode:    modeHybrid,
+		Port:    0,
+		WebPath: "/",
+		WSPath:  "/ws-rmte",
+	}
+	sessionMu.Lock()
+	sessions = make(map[string]*Session)
+	sessionMu.Unlock()
+
+	s := httptest.NewServer(http.HandlerFunc(handleWS))
+	defer s.Close()
+	wsURL := "ws" + strings.TrimPrefix(s.URL, "http")
+
+	token := generateAuthToken("legacy-secret")
+
+	// Legacy v0.8.0 host 1 (no host_instance_id)
+	conn1, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("conn1 dial failed: %v", err)
+	}
+	defer conn1.Close()
+	_ = conn1.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "legacybox",
+		"auth_token":       token,
+		"protocol_version": protocolVersion,
+	})
+	var r1 map[string]interface{}
+	if err := conn1.ReadJSON(&r1); err != nil || r1["type"] != "auth_success" {
+		t.Fatalf("legacy conn1 auth failed: %v %+v", err, r1)
+	}
+
+	// Legacy v0.8.0 host 2 (also no host_instance_id) -> compatible with v0.8.0 reconnect
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("conn2 dial failed: %v", err)
+	}
+	defer conn2.Close()
+	_ = conn2.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "legacybox",
+		"auth_token":       token,
+		"protocol_version": protocolVersion,
+	})
+	var r2 map[string]interface{}
+	if err := conn2.ReadJSON(&r2); err != nil || r2["type"] != "auth_success" {
+		t.Fatalf("legacy conn2 reconnect failed: %v %+v", err, r2)
+	}
+}
+

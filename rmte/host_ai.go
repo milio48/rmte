@@ -9,20 +9,58 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
 
 var (
-	aiTabMu     sync.Mutex
-	aiExecMutex sync.Mutex
-	aiTabID     byte = 0
-	aiTabActive bool
-	aiAnsiRegex = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(\x07|\x1b\\)|\x1b[()][A-Z0-9]|\r`)
+	aiTabMu                sync.Mutex
+	aiExecMutex            sync.Mutex
+	aiTabID                byte = 0
+	aiTabActive            bool
+	aiAnsiRegex            = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(\x07|\x1b\\)|\x1b[()][A-Z0-9]|\r`)
+	aiShellPromptPrefix    = regexp.MustCompile(`^(?:(?:sh|ash|dash|bash|zsh)(?:-[0-9.]+)?[$#%>]\s+)+`)
+	aiShellPromptOnlyLine  = regexp.MustCompile(`^(?:\s*(?:sh|ash|dash|bash|zsh)(?:-[0-9.]+)?[$#%>]\s*)+$`)
 )
 
 func stripANSI(in []byte) string {
 	return aiAnsiRegex.ReplaceAllString(string(in), "")
+}
+
+func cleanAIPromptOutput(s string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	// Strip leading prompt-only lines and leading shell prompt prefix on first content line
+	for len(lines) > 0 && aiShellPromptOnlyLine.MatchString(lines[0]) {
+		lines = lines[1:]
+	}
+	if len(lines) > 0 {
+		lines[0] = aiShellPromptPrefix.ReplaceAllString(lines[0], "")
+	}
+	// Strip trailing empty/prompt-only lines ONLY when trailing prompt noise is present
+	trimmedPrompt := false
+	for len(lines) > 0 {
+		last := lines[len(lines)-1]
+		if last == "" && trimmedPrompt {
+			lines = lines[:len(lines)-1]
+			continue
+		}
+		if aiShellPromptOnlyLine.MatchString(last) {
+			lines = lines[:len(lines)-1]
+			trimmedPrompt = true
+			continue
+		}
+		// Check one trailing empty element before a prompt-only line
+		if last == "" && len(lines) >= 2 && aiShellPromptOnlyLine.MatchString(lines[len(lines)-2]) {
+			lines = lines[:len(lines)-1]
+			continue
+		}
+		break
+	}
+	return strings.Join(lines, "\n")
 }
 
 func ensureAITab(conn *SafeConn) (byte, *TabSession, error) {
@@ -84,41 +122,46 @@ func ensureAITab(conn *SafeConn) (byte, *TabSession, error) {
 	aiTabActive = true
 	aiTabMu.Unlock()
 
-	// Readiness probe: send __RMTE_READY__ and wait for it to be echoed/executed (POSIX only)
-	if runtime.GOOS != "windows" && tab.WriteCloser != nil {
-		readyChan := make(chan []byte, 10)
-		doneChan := make(chan struct{})
-
-		tab.AIListenerMu.Lock()
-		tab.AIListener = readyChan
-		tab.AIDoneChan = doneChan
-		tab.AIListenerMu.Unlock()
-
-		_, _ = tab.WriteCloser.Write([]byte("printf \"__RMTE_READY__\\n\"\n"))
-		readyTimeout := time.After(3 * time.Second)
-		ready := false
-		for !ready {
-			select {
-			case chunk := <-readyChan:
-				if bytes.Contains(chunk, []byte("__RMTE_READY__")) {
-					ready = true
-				}
-			case <-readyTimeout:
-				ready = true // proceed without deadlock
-			case <-tab.AIProcessDone:
-				ready = true
-			}
-		}
-
-		tab.AIListenerMu.Lock()
-		tab.AIListener = nil
-		tab.AIDoneChan = nil
-		tab.AIListenerMu.Unlock()
-		close(doneChan)
-	}
+	// Readiness probe: suppress interactive prompts and wait for __RMTE_READY__ (POSIX only)
+	initPOSIXAIShell(tab)
 
 	logEvent(conn, "AI_TAB_INIT", "host", fmt.Sprintf("Initialized [AI] Tab %d", newID))
 	return newID, tab, nil
+}
+
+func initPOSIXAIShell(tab *TabSession) {
+	if runtime.GOOS == "windows" || tab == nil || tab.WriteCloser == nil {
+		return
+	}
+	readyChan := make(chan []byte, 10)
+	doneChan := make(chan struct{})
+
+	tab.AIListenerMu.Lock()
+	tab.AIListener = readyChan
+	tab.AIDoneChan = doneChan
+	tab.AIListenerMu.Unlock()
+
+	_, _ = tab.WriteCloser.Write([]byte("export PS1='' PS2='' PROMPT_COMMAND=''; PS1=''; PS2=''; PROMPT=''; RPROMPT=''\nprintf \"__RMTE_READY__\\n\"\n"))
+	readyTimeout := time.After(3 * time.Second)
+	ready := false
+	for !ready {
+		select {
+		case chunk := <-readyChan:
+			if bytes.Contains(chunk, []byte("__RMTE_READY__")) {
+				ready = true
+			}
+		case <-readyTimeout:
+			ready = true // proceed without deadlock
+		case <-tab.AIProcessDone:
+			ready = true
+		}
+	}
+
+	tab.AIListenerMu.Lock()
+	tab.AIListener = nil
+	tab.AIDoneChan = nil
+	tab.AIListenerMu.Unlock()
+	close(doneChan)
 }
 
 func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, int, error) {
@@ -264,15 +307,15 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 					select {
 					case <-tab.AIProcessDone:
 					default:
-						// Process is hopelessly hung (ignoring SIGINT); kill to protect future commands
-						if tab.Cmd != nil && tab.Cmd.Process != nil {
-							_ = tab.Cmd.Process.Kill()
-						}
+						// Process is hopelessly hung (ignoring SIGINT); kill process group to protect future commands
+						killTabProcessGroup(tab)
 						tab.Close()
 						aiTabMu.Lock()
 						tabsMu.Lock()
-						delete(tabs, aiTabID)
-						aiTabActive = false
+						if tabs[aiTabID] == tab {
+							delete(tabs, aiTabID)
+							aiTabActive = false
+						}
 						tabsMu.Unlock()
 						aiTabMu.Unlock()
 					}
@@ -281,7 +324,7 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 			}
 			graceTimer.Stop()
 
-			cleanOutput := stripANSI(rawBuf.Bytes())
+			cleanOutput := cleanAIPromptOutput(stripANSI(rawBuf.Bytes()))
 			if len(cleanOutput) > 1024*1024 {
 				cleanOutput = cleanOutput[:1024*1024] + "\n[Output truncated by RMTE buffer limit]"
 			}
@@ -289,7 +332,7 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 		}
 	}
 
-	cleanOutput := stripANSI(rawBuf.Bytes())
+	cleanOutput := cleanAIPromptOutput(stripANSI(rawBuf.Bytes()))
 	if len(cleanOutput) > 1024*1024 {
 		cleanOutput = cleanOutput[:1024*1024] + "\n[Output truncated by RMTE buffer limit]"
 	}
@@ -369,6 +412,50 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 		return
 	}
 
+	tabMode, _ := ctrl["tab"].(string)
+	if strings.EqualFold(strings.TrimSpace(tabMode), "new") {
+		newID, ok := allocTabID()
+		if !ok {
+			conn.WriteJSON(map[string]interface{}{
+				"type":        "control",
+				"action":      "ai_exec_result",
+				"target_conn": targetConn,
+				"error":       "No free terminal tab id; close a tab first",
+				"exit_code":   1,
+			})
+			return
+		}
+		tabTitle := "[AI-New]"
+		if tn, ok := ctrl["tab_name"].(string); ok && tn != "" {
+			tabTitle = fmt.Sprintf("[%s]", tn)
+		}
+		createTabWithTitle(newID, conn, tabTitle, true)
+		tabsMu.RLock()
+		ephemeralTab := tabs[newID]
+		tabsMu.RUnlock()
+		if ephemeralTab == nil {
+			conn.WriteJSON(map[string]interface{}{
+				"type":        "control",
+				"action":      "ai_exec_result",
+				"target_conn": targetConn,
+				"error":       "Failed to initialize ephemeral execution tab",
+				"exit_code":   1,
+			})
+			return
+		}
+		defer func() {
+			killTabProcessGroup(ephemeralTab)
+			ephemeralTab.Close()
+			tabsMu.Lock()
+			delete(tabs, newID)
+			tabsMu.Unlock()
+		}()
+
+		initPOSIXAIShell(ephemeralTab)
+		runOnAITabAndReply(ephemeralTab, command, timeoutSec, targetConn, conn)
+		return
+	}
+
 	// Synchronous execution in persistent [AI] tab
 	aiExecMutex.Lock()
 	defer aiExecMutex.Unlock()
@@ -386,32 +473,66 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 	}
 	_ = tabID
 
+	runOnAITabAndReply(tab, command, timeoutSec, targetConn, conn)
+}
+
+func runOnAITabAndReply(tab *TabSession, command string, timeoutSec int, targetConn string, conn *SafeConn) {
 	var stdout string
 	var exitCode int
+	var err error
 	if runtime.GOOS == "windows" {
 		stdout, exitCode, err = executeAICommandWindows(tab, command, timeoutSec)
 	} else {
 		stdout, exitCode, err = executeAICommand(tab, command, timeoutSec)
 	}
-	if err != nil {
-		conn.WriteJSON(map[string]interface{}{
-			"type":        "control",
-			"action":      "ai_exec_result",
-			"target_conn": targetConn,
-			"error":       err.Error(),
-			"stdout":      stdout,
-			"exit_code":   exitCode,
-		})
-		return
-	}
-
-	conn.WriteJSON(map[string]interface{}{
+	resp := map[string]interface{}{
 		"type":        "control",
 		"action":      "ai_exec_result",
 		"target_conn": targetConn,
 		"stdout":      stdout,
 		"exit_code":   exitCode,
-	})
+	}
+	if err != nil {
+		resp["error"] = err.Error()
+	}
+	conn.WriteJSON(resp)
+}
+
+func handleAIExecReset(targetConn string, conn *SafeConn) {
+	var oldTab *TabSession
+	var oldTabID byte
+	aiTabMu.Lock()
+	if aiTabActive {
+		tabsMu.Lock()
+		oldTab = tabs[aiTabID]
+		oldTabID = aiTabID
+		delete(tabs, aiTabID)
+		tabsMu.Unlock()
+		aiTabActive = false
+	}
+	aiTabMu.Unlock()
+
+	if oldTab != nil {
+		killTabProcessGroup(oldTab)
+		oldTab.Close()
+		logEvent(conn, "AI_TAB_RESET", targetConn, fmt.Sprintf("Reset [AI] Tab %d", oldTabID))
+		if conn != nil {
+			_ = conn.WriteJSON(map[string]interface{}{
+				"type":   "control",
+				"action": "tab_deleted",
+				"tab_id": oldTabID,
+			})
+		}
+	}
+
+	if conn != nil {
+		_ = conn.WriteJSON(map[string]interface{}{
+			"type":        "control",
+			"action":      "ai_exec_reset_result",
+			"target_conn": targetConn,
+			"ok":          true,
+		})
+	}
 }
 
 func handleAIGetInfo(targetConn string, conn *SafeConn) {
@@ -438,15 +559,16 @@ func handleAIGetInfo(targetConn string, conn *SafeConn) {
 
 	opts := getHostOptions()
 	info := map[string]interface{}{
-		"os":         runtime.GOOS,
-		"arch":       runtime.GOARCH,
-		"hostname":   hostname,
-		"work_dir":   wd,
-		"pid":        os.Getpid(),
-		"preview":    opts.Preview,
-		"tabs":       activeList,
-		"allow_exec": opts.AllowExec,
-		"version":    appVersion,
+		"os":               runtime.GOOS,
+		"arch":             runtime.GOARCH,
+		"hostname":         hostname,
+		"work_dir":         wd,
+		"pid":              os.Getpid(),
+		"host_instance_id": getHostInstanceID(),
+		"preview":          opts.Preview,
+		"tabs":             activeList,
+		"allow_exec":       opts.AllowExec,
+		"version":          appVersion,
 	}
 
 	conn.WriteJSON(map[string]interface{}{

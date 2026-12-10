@@ -89,8 +89,9 @@ type Session struct {
 	ReconnectTimer *time.Timer
 
 	// Metrics & Admin monitoring
-	HostIP    string
-	CreatedAt time.Time
+	HostIP         string
+	HostInstanceID string
+	CreatedAt      time.Time
 	BytesRx   uint64
 	BytesTx   uint64
 	FileBytes uint64
@@ -230,6 +231,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		Client          string `json:"client"` // "web" | "cli" (self-declared)
 		Preview         bool   `json:"preview"`
 		Buffer          int    `json:"buffer"`
+		HostInstanceID  string `json:"host_instance_id"`
 	}
 
 	if err := json.Unmarshal(msg, &auth); err != nil || auth.Type != "auth" {
@@ -262,8 +264,18 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 				// Every password holder is trusted, so the password-derived
 				// token also lets a (restarted) host resume its session.
 				if existingSess.AuthToken != "" && subtle.ConstantTimeCompare([]byte(existingSess.AuthToken), []byte(auth.AuthToken)) == 1 {
-					fmt.Printf("Host reconnecting for active session %s from %s. Replacing stale connection.\n", reqID, r.RemoteAddr)
 					existingSess.Mutex.Lock()
+					if existingSess.Host != nil && (auth.HostInstanceID != "" || existingSess.HostInstanceID != "") && auth.HostInstanceID != existingSess.HostInstanceID {
+						existingSess.Mutex.Unlock()
+						sessionMu.Unlock()
+						conn.WriteJSON(map[string]string{
+							"type":    "error",
+							"message": fmt.Sprintf("session ID %q already has an active host", reqID),
+						})
+						fmt.Printf("Host rejected from %s: session ID %q already has an active host\n", r.RemoteAddr, reqID)
+						return
+					}
+					fmt.Printf("Host reconnecting for active session %s from %s. Replacing stale connection.\n", reqID, r.RemoteAddr)
 					if existingSess.ReconnectTimer != nil {
 						existingSess.ReconnectTimer.Stop()
 						existingSess.ReconnectTimer = nil
@@ -273,6 +285,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 					}
 					existingSess.Host = conn
 					existingSess.HostIP = clientIP
+					existingSess.HostInstanceID = auth.HostInstanceID
 
 					// Notify viewers that host reconnected
 					hostUpMsg, _ := json.Marshal(map[string]interface{}{
@@ -339,6 +352,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 				PreviewEnabled: auth.Preview,
 				ProxySecret:    proxySecret,
 				HostIP:         clientIP,
+				HostInstanceID: auth.HostInstanceID,
 				CreatedAt:      time.Now(),
 			}
 			sessions[sessionID] = s
@@ -355,6 +369,9 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			"type":           "auth_success",
 			"session_id":     sessionID,
 			"clamped_buffer": clampedBuffer,
+		}
+		if s.HostInstanceID != "" {
+			resp["host_instance_id"] = s.HostInstanceID
 		}
 		if serverCfg != nil {
 			resp["web_path"] = serverCfg.WebPath
