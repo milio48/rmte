@@ -189,7 +189,7 @@ func terminateSession(sessionID string) bool {
 func generateAdminToken() string {
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("token-%d", time.Now().UnixNano())
+		panic(fmt.Sprintf("admin: crypto/rand failed: %v", err))
 	}
 	return hex.EncodeToString(b)
 }

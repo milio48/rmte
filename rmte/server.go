@@ -130,7 +130,16 @@ var (
 
 	// serverCfg is the active relay configuration (set by runServer)
 	serverCfg *ServeConfig
+
+	// nextConnSeq guarantees unique connection IDs even when wall-clock granularity
+	// returns identical UnixNano values on rapid consecutive connections (e.g. Windows).
+	nextConnSeq atomic.Uint64
 )
+
+// nextConnID returns a process-unique relay connection ID.
+func nextConnID() string {
+	return fmt.Sprintf("c-%d-%d", time.Now().UnixNano(), nextConnSeq.Add(1))
+}
 
 func runServer(cfg *ServeConfig) {
 	serverCfg = cfg
@@ -212,7 +221,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	var role string
 	var sessionID string
 	var viewerID string
-	var connID = fmt.Sprintf("c-%d", time.Now().UnixNano())
+	var connID = nextConnID()
 
 	// Wait for auth message
 	_, msg, err := conn.ReadMessage()

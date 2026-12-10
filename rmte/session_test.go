@@ -1116,6 +1116,9 @@ func TestViewerConnectionLimitTotalConns(t *testing.T) {
 	if err := vConn2.ReadJSON(&vResp2); err != nil || vResp2["type"] != "auth_success" {
 		t.Fatalf("viewer 2 auth failed: %v, resp: %+v", err, vResp2)
 	}
+	if vResp1["conn_id"] == vResp2["conn_id"] {
+		t.Fatalf("expected distinct conn_id per viewer connection, both got %v", vResp1["conn_id"])
+	}
 
 	// Viewer Connection 3 (Viewer "userB" or tab 3) -> Exceeds MaxViewers=2!
 	vConn3, _, err := dialer.Dial(wsURL, nil)
@@ -1849,5 +1852,18 @@ func TestServerAllowsLegacyV080HostWithoutInstanceID(t *testing.T) {
 	var r2 map[string]interface{}
 	if err := conn2.ReadJSON(&r2); err != nil || r2["type"] != "auth_success" {
 		t.Fatalf("legacy conn2 reconnect failed: %v %+v", err, r2)
+	}
+}
+
+// Connection IDs must stay unique even in a tight loop: coarse wall-clock
+// granularity (notably on Windows) makes bare UnixNano IDs collide.
+func TestNextConnIDUnique(t *testing.T) {
+	seen := make(map[string]struct{}, 10000)
+	for i := 0; i < 10000; i++ {
+		id := nextConnID()
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate conn id %q at iteration %d", id, i)
+		}
+		seen[id] = struct{}{}
 	}
 }
