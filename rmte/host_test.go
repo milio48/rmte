@@ -318,8 +318,17 @@ func newTestConnPair(t *testing.T) (*SafeConn, *websocket.Conn) {
 	return serverConn, client
 }
 
+func newCanonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if canonical, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = canonical
+	}
+	return dir
+}
+
 func TestPrepareSaveTransferIDCollisionFromTwoViewers(t *testing.T) {
-	workDir := t.TempDir()
+	workDir := newCanonicalTempDir(t)
 	origWorkDir := hostWorkDir
 	origSandbox := hostSandbox
 	origBuf := getMaxBufferSize()
@@ -377,7 +386,7 @@ func TestPrepareSaveTransferIDCollisionFromTwoViewers(t *testing.T) {
 }
 
 func TestPrepareSaveTTLExpirationDeletesPendingSave(t *testing.T) {
-	workDir := t.TempDir()
+	workDir := newCanonicalTempDir(t)
 	origWorkDir := hostWorkDir
 	origSandbox := hostSandbox
 	origTTL := pendingSaveTTL
