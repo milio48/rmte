@@ -404,13 +404,13 @@ func TestBotFileTransferStageDiagnosticsOnTimeout(t *testing.T) {
 
 	// 1. ReadFile times out AFTER read_file_start -> stage must be read_file_start_received
 	_, err = bot.ReadFile("tes.txt")
-	if err == nil || !strings.Contains(err.Error(), "transfer_id=1") || !strings.Contains(err.Error(), "stage=read_file_start_received") {
-		t.Fatalf("expected transfer_id=1 and stage=read_file_start_received, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "transfer_id=") || strings.Contains(err.Error(), "transfer_id=0") || !strings.Contains(err.Error(), "stage=read_file_start_received") {
+		t.Fatalf("expected non-zero transfer_id and stage=read_file_start_received, got: %v", err)
 	}
 
 	// 2. WriteFile times out waiting for ready_for_data -> stage must be prepare_save_sent
 	err = bot.WriteFile("probe.txt", []byte("hi"))
-	if err == nil || !strings.Contains(err.Error(), "transfer_id=2") || !strings.Contains(err.Error(), "stage=prepare_save_sent") {
-		t.Fatalf("expected transfer_id=2 and stage=prepare_save_sent, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "transfer_id=") || strings.Contains(err.Error(), "transfer_id=0") || !strings.Contains(err.Error(), "stage=prepare_save_sent") {
+		t.Fatalf("expected non-zero transfer_id and stage=prepare_save_sent, got: %v", err)
 	}
 }

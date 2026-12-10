@@ -1851,4 +1851,3 @@ func TestServerAllowsLegacyV080HostWithoutInstanceID(t *testing.T) {
 		t.Fatalf("legacy conn2 reconnect failed: %v %+v", err, r2)
 	}
 }
-

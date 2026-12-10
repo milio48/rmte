@@ -21,4 +21,3 @@ func killTabProcessGroup(tab *TabSession) {
 	}
 	_ = tab.Cmd.Process.Kill()
 }
-

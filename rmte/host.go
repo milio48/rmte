@@ -103,7 +103,10 @@ type PendingSave struct {
 	Path       string
 	TargetConn string
 	TransferID uint32
+	CreatedAt  time.Time
 }
+
+var pendingSaveTTL = 60 * time.Second
 
 const dataChannelTabID byte = 255
 const lobbyTabID byte = 255 // Sentinel Tab ID representing users in Menu / Lobby (unfocused)
@@ -1125,6 +1128,11 @@ func handleReqDir(reqPath, targetConn string, conn *SafeConn) {
 				size = targetInfo.Size()
 			}
 		}
+		if isDir {
+			// Directory sizes are platform-dependent (0 on Windows, nonzero on Linux);
+			// report 0 so directory listings are deterministic across platforms.
+			size = 0
+		}
 		files = append(files, FileEntry{
 			Name:  e.Name(),
 			IsDir: isDir,
@@ -1271,13 +1279,39 @@ func handlePrepareSave(reqPath, targetConn string, transferID uint32, conn *Safe
 		return
 	}
 
-	pendingSaveMu.Lock()
-	pendingSaves[transferID] = &PendingSave{
+	ttl := pendingSaveTTL
+	now := time.Now()
+	ps := &PendingSave{
 		Path:       absPath,
 		TargetConn: targetConn,
 		TransferID: transferID,
+		CreatedAt:  now,
 	}
+
+	pendingSaveMu.Lock()
+	if existing := pendingSaves[transferID]; existing != nil && existing.TargetConn != targetConn && now.Sub(existing.CreatedAt) < ttl {
+		pendingSaveMu.Unlock()
+		conn.WriteJSON(map[string]interface{}{
+			"type":        "control",
+			"action":      "fm_error",
+			"target_conn": targetConn,
+			"transfer_id": transferID,
+			"message":     "transfer_id already in flight; retry",
+		})
+		return
+	}
+	pendingSaves[transferID] = ps
 	pendingSaveMu.Unlock()
+
+	if ttl > 0 {
+		time.AfterFunc(ttl, func() {
+			pendingSaveMu.Lock()
+			if pendingSaves[transferID] == ps {
+				delete(pendingSaves, transferID)
+			}
+			pendingSaveMu.Unlock()
+		})
+	}
 
 	conn.WriteJSON(map[string]interface{}{
 		"type":        "control",

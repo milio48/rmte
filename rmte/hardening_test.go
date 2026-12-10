@@ -206,3 +206,61 @@ func TestAllocTabIDSkipsUsedAndReserved(t *testing.T) {
 		t.Fatalf("expected 252 free ids, got %d", len(seen))
 	}
 }
+
+// A queued SafeConn that also has a ctl channel must seal before
+// enqueueing; raw JSON on the wire would break zero-knowledge silently.
+func TestQueuedWriteJSONStillSealsWithCtl(t *testing.T) {
+	host, viewer := ctlTestPair(t, "sess")
+	_ = viewer
+	url := queuedServer(t, 8, 2*time.Second, func(c *SafeConn) {
+		c.ctl = host
+		_ = c.WriteJSON(map[string]interface{}{
+			"type": "control", "action": "ai_exec_result",
+			"target_conn": "v1", "stdout": "secret-output",
+		})
+	})
+	client, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, data, err := client.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"ai_exec_result", "secret-output", "stdout"} {
+		if strings.Contains(string(data), leak) {
+			t.Fatalf("queued WriteJSON leaked %q in plaintext: %s", leak, data)
+		}
+	}
+	if !strings.Contains(string(data), `"type":"e2e"`) {
+		t.Fatalf("expected sealed envelope, got: %s", data)
+	}
+}
+
+// Queued WriteJSON must remain non-blocking even while the writer goroutine holds c.mu.
+func TestQueuedWriteJSONDoesNotBlockOnWriterMu(t *testing.T) {
+	host, _ := ctlTestPair(t, "sess-nonblock")
+	c := &SafeConn{
+		ctl:  host,
+		out:  make(chan queuedFrame, 8),
+		done: make(chan struct{}),
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.WriteJSON(map[string]interface{}{"type": "control", "action": "pong"})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("queued WriteJSON failed: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("queued WriteJSON blocked on socket write mutex c.mu")
+	}
+}

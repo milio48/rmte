@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -362,3 +363,83 @@ func TestBotClientResyncRetriesInFlightRequest(t *testing.T) {
 	}
 }
 
+func TestBotClientResyncDoesNotResendNonIdempotentOps(t *testing.T) {
+	if err := setupCrypto("resync-nonidemp-secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	counts := map[string]int{}
+
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer raw.Close()
+
+		var authMsg map[string]interface{}
+		if err := raw.ReadJSON(&authMsg); err != nil {
+			return
+		}
+		_ = raw.WriteJSON(map[string]interface{}{
+			"type":       "auth_success",
+			"session_id": "nonidemp",
+		})
+
+		host1 := &SafeConn{Conn: raw, ctl: newCtlChannel(aesGCM, "nonidemp", true)}
+		announceHostEpoch(host1)
+
+		for {
+			_, data, err := raw.ReadMessage()
+			if err != nil {
+				return
+			}
+			msg, ok := hostAcceptControl(host1, data)
+			if !ok {
+				continue
+			}
+			action, _ := msg["action"].(string)
+			switch action {
+			case "ai_exec", "delete_file", "rename_file":
+				mu.Lock()
+				counts[action]++
+				mu.Unlock()
+				// Trigger a ctl_resync with a new epoch instead of replying normally
+				newHost := &SafeConn{Conn: raw, ctl: newCtlChannel(aesGCM, "nonidemp", true)}
+				_, _ = hostAcceptControl(newHost, data)
+				host1 = newHost
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	bot, err := newBotClient(wsURL, "nonidemp", "resync-nonidemp-secret", "bot", false)
+	if err != nil {
+		t.Fatalf("newBotClient failed: %v", err)
+	}
+	defer bot.Close()
+
+	time.Sleep(100 * time.Millisecond)
+
+	if _, _, err := bot.ExecCommand("rm -rf /tmp/x", 5, false, ""); err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("expected outcome unknown error for ai_exec on resync, got: %v", err)
+	}
+	if err := bot.DeleteFile("foo.txt"); err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("expected outcome unknown error for delete_file on resync, got: %v", err)
+	}
+	if err := bot.RenameFile("a.txt", "b.txt"); err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("expected outcome unknown error for rename_file on resync, got: %v", err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, op := range []string{"ai_exec", "delete_file", "rename_file"} {
+		if counts[op] != 1 {
+			t.Fatalf("expected %s to be sent once (no blind resend), sent %d times", op, counts[op])
+		}
+	}
+}

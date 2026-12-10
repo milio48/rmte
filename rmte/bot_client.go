@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -445,7 +447,6 @@ func (b *BotClient) ExecCommandInTab(command string, timeoutSec int, background 
 	timer := time.NewTimer(waitDuration)
 	defer timer.Stop()
 
-	resyncRetries := 0
 	for {
 		select {
 		case res := <-ch:
@@ -467,12 +468,11 @@ func (b *BotClient) ExecCommandInTab(command string, timeoutSec int, background 
 			return stdout, exitCode, nil
 
 		case <-resyncCh:
-			if resyncRetries < 1 {
-				resyncRetries++
-				if err := b.conn.WriteJSON(msg); err != nil {
-					return "", 1, fmt.Errorf("failed to resend ai_exec after resync: %w", err)
-				}
-			}
+			// Do not blindly resend ai_exec: a resync can also fire for a
+			// different message while this command already ran on the
+			// previous host, and resending would execute it twice. Surface
+			// the ambiguity; the caller decides whether to retry.
+			return "", 1, fmt.Errorf("connection resynced during ai_exec; command outcome unknown (it may or may not have run)")
 
 		case <-timer.C:
 			return "", 124, fmt.Errorf("ai_exec timed out waiting for host response after %v", waitDuration)
@@ -538,17 +538,35 @@ func (b *BotClient) GetInfo() (map[string]interface{}, error) {
 	}
 }
 
+func (b *BotClient) allocateTransfer(pt *pendingTransfer) uint32 {
+	b.xferMu.Lock()
+	defer b.xferMu.Unlock()
+	for {
+		var buf [4]byte
+		var tid uint32
+		if _, err := rand.Read(buf[:]); err == nil {
+			tid = binary.BigEndian.Uint32(buf[:])
+		}
+		if tid == 0 {
+			tid = b.nextXferID.Add(1)
+		}
+		if tid == 0 {
+			continue
+		}
+		if _, exists := b.pendingXfer[tid]; !exists {
+			b.pendingXfer[tid] = pt
+			return tid
+		}
+	}
+}
+
 // ReadFile fetches file contents from the remote host.
 func (b *BotClient) ReadFile(remotePath string) ([]byte, error) {
-	transferID := b.nextXferID.Add(1)
 	pt := &pendingTransfer{
 		dataChan: make(chan []byte, 1),
 		errChan:  make(chan error, 1),
 	}
-
-	b.xferMu.Lock()
-	b.pendingXfer[transferID] = pt
-	b.xferMu.Unlock()
+	transferID := b.allocateTransfer(pt)
 
 	resyncID, resyncCh := b.subscribeResync()
 	defer func() {
@@ -597,16 +615,12 @@ func (b *BotClient) ReadFile(remotePath string) ([]byte, error) {
 
 // WriteFile writes content to a file on the remote host.
 func (b *BotClient) WriteFile(remotePath string, data []byte) error {
-	transferID := b.nextXferID.Add(1)
 	pt := &pendingTransfer{
 		readyChan: make(chan struct{}, 1),
 		doneChan:  make(chan struct{}, 1),
 		errChan:   make(chan error, 1),
 	}
-
-	b.xferMu.Lock()
-	b.pendingXfer[transferID] = pt
-	b.xferMu.Unlock()
+	transferID := b.allocateTransfer(pt)
 
 	resyncID, resyncCh := b.subscribeResync()
 	defer func() {
@@ -751,7 +765,10 @@ func (b *BotClient) ListFiles(remotePath string) ([]FileInfoEntry, error) {
 	}
 }
 
-func (b *BotClient) doFMControlOp(action string, reqMsg map[string]interface{}) error {
+// doFMControlOp runs a file-manager control operation. Only idempotent
+// operations (mkdir) are resent after a ctl resync; delete/rename report
+// an unknown outcome instead, because the first attempt may have applied.
+func (b *BotClient) doFMControlOp(action string, idempotent bool, reqMsg map[string]interface{}) error {
 	b.fmMu.Lock()
 	defer b.fmMu.Unlock()
 
@@ -788,6 +805,9 @@ func (b *BotClient) doFMControlOp(action string, reqMsg map[string]interface{}) 
 			}
 			return nil
 		case <-resyncCh:
+			if !idempotent {
+				return fmt.Errorf("connection resynced during %s; outcome unknown (it may or may not have applied)", action)
+			}
 			if resyncRetries < 1 {
 				resyncRetries++
 				if err := b.conn.WriteJSON(reqMsg); err != nil {
@@ -804,7 +824,7 @@ func (b *BotClient) doFMControlOp(action string, reqMsg map[string]interface{}) 
 
 // CreateDir creates a directory (including parent directories) on the remote host.
 func (b *BotClient) CreateDir(remotePath string) error {
-	return b.doFMControlOp("create_dir", map[string]interface{}{
+	return b.doFMControlOp("create_dir", true, map[string]interface{}{
 		"type":   "control",
 		"action": "create_dir",
 		"path":   remotePath,
@@ -813,7 +833,7 @@ func (b *BotClient) CreateDir(remotePath string) error {
 
 // DeleteFile deletes a file or directory on the remote host.
 func (b *BotClient) DeleteFile(remotePath string) error {
-	return b.doFMControlOp("delete_file", map[string]interface{}{
+	return b.doFMControlOp("delete_file", false, map[string]interface{}{
 		"type":   "control",
 		"action": "delete_file",
 		"path":   remotePath,
@@ -822,7 +842,7 @@ func (b *BotClient) DeleteFile(remotePath string) error {
 
 // RenameFile renames or moves a file or directory on the remote host.
 func (b *BotClient) RenameFile(oldPath, newPath string) error {
-	return b.doFMControlOp("rename_file", map[string]interface{}{
+	return b.doFMControlOp("rename_file", false, map[string]interface{}{
 		"type":     "control",
 		"action":   "rename_file",
 		"old_path": oldPath,

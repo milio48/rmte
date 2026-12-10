@@ -2,11 +2,16 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestIsInternalRmteFile(t *testing.T) {
@@ -286,5 +291,147 @@ func TestHostChatHistoryMaxChat(t *testing.T) {
 	chatsZero := getHostChatHistory()
 	if len(chatsZero) != 0 {
 		t.Errorf("expected 0 chats with MaxChat=0, got %d", len(chatsZero))
+	}
+}
+
+func newTestConnPair(t *testing.T) (*SafeConn, *websocket.Conn) {
+	t.Helper()
+	up := websocket.Upgrader{}
+	serverConnCh := make(chan *SafeConn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		serverConnCh <- &SafeConn{Conn: raw}
+	}))
+	t.Cleanup(srv.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	serverConn := <-serverConnCh
+	t.Cleanup(func() { _ = serverConn.Close() })
+	return serverConn, client
+}
+
+func TestPrepareSaveTransferIDCollisionFromTwoViewers(t *testing.T) {
+	workDir := t.TempDir()
+	origWorkDir := hostWorkDir
+	origSandbox := hostSandbox
+	origBuf := getMaxBufferSize()
+	t.Cleanup(func() {
+		hostWorkDir = origWorkDir
+		hostSandbox = origSandbox
+		setMaxBufferSize(origBuf)
+		pendingSaveMu.Lock()
+		pendingSaves = make(map[uint32]*PendingSave)
+		pendingSaveMu.Unlock()
+	})
+	hostWorkDir = workDir
+	hostSandbox = true
+	setMaxBufferSize(1024 * 1024)
+
+	conn, client := newTestConnPair(t)
+	const sharedID uint32 = 777
+
+	// 1. Viewer A registers transfer_id 777 for a.txt
+	handlePrepareSave("a.txt", "viewer-a", sharedID, conn)
+	var msg1 map[string]interface{}
+	if err := client.ReadJSON(&msg1); err != nil {
+		t.Fatalf("read msg1: %v", err)
+	}
+	if msg1["action"] != "ready_for_data" || msg1["target_conn"] != "viewer-a" {
+		t.Fatalf("expected ready_for_data for viewer-a, got %+v", msg1)
+	}
+
+	// 2. Viewer B tries to register the same transfer_id 777 while A's save is in flight
+	handlePrepareSave("b.txt", "viewer-b", sharedID, conn)
+	var msg2 map[string]interface{}
+	if err := client.ReadJSON(&msg2); err != nil {
+		t.Fatalf("read msg2: %v", err)
+	}
+	if msg2["action"] != "fm_error" || msg2["target_conn"] != "viewer-b" || !strings.Contains(fmt.Sprint(msg2["message"]), "in flight") {
+		t.Fatalf("expected collision fm_error for viewer-b, got %+v", msg2)
+	}
+
+	// 3. Viewer A's data frame still writes to a.txt intact (b.txt must not exist)
+	handleDataChannelWrite(sharedID, []byte("from-viewer-a"), conn)
+	var msg3 map[string]interface{}
+	if err := client.ReadJSON(&msg3); err != nil {
+		t.Fatalf("read msg3: %v", err)
+	}
+	if msg3["action"] != "file_saved" || msg3["target_conn"] != "viewer-a" {
+		t.Fatalf("expected file_saved for viewer-a, got %+v", msg3)
+	}
+	gotA, err := os.ReadFile(filepath.Join(workDir, "a.txt"))
+	if err != nil || string(gotA) != "from-viewer-a" {
+		t.Fatalf("a.txt unexpected: err=%v data=%q", err, string(gotA))
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "b.txt")); !os.IsNotExist(err) {
+		t.Fatalf("b.txt should not exist after collision rejection")
+	}
+}
+
+func TestPrepareSaveTTLExpirationDeletesPendingSave(t *testing.T) {
+	workDir := t.TempDir()
+	origWorkDir := hostWorkDir
+	origSandbox := hostSandbox
+	origTTL := pendingSaveTTL
+	origBuf := getMaxBufferSize()
+	t.Cleanup(func() {
+		hostWorkDir = origWorkDir
+		hostSandbox = origSandbox
+		pendingSaveTTL = origTTL
+		setMaxBufferSize(origBuf)
+		pendingSaveMu.Lock()
+		pendingSaves = make(map[uint32]*PendingSave)
+		pendingSaveMu.Unlock()
+	})
+	hostWorkDir = workDir
+	hostSandbox = true
+	pendingSaveTTL = 60 * time.Millisecond
+	setMaxBufferSize(1024 * 1024)
+
+	conn, client := newTestConnPair(t)
+	const xferID uint32 = 888
+
+	handlePrepareSave("stale.txt", "viewer-stale", xferID, conn)
+	var msg1 map[string]interface{}
+	if err := client.ReadJSON(&msg1); err != nil || msg1["action"] != "ready_for_data" {
+		t.Fatalf("expected ready_for_data, got err=%v msg=%+v", err, msg1)
+	}
+
+	// Wait past TTL and confirm entry was deleted from pendingSaves
+	deadline := time.Now().Add(1 * time.Second)
+	expired := false
+	for time.Now().Before(deadline) {
+		pendingSaveMu.Lock()
+		_, exists := pendingSaves[xferID]
+		pendingSaveMu.Unlock()
+		if !exists {
+			expired = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !expired {
+		t.Fatalf("expected pendingSaves[%d] to be deleted after TTL", xferID)
+	}
+
+	// Late Tab 255 data frame for expired transfer must NOT write stale.txt
+	handleDataChannelWrite(xferID, []byte("late-payload"), conn)
+	if _, err := os.Stat(filepath.Join(workDir, "stale.txt")); !os.IsNotExist(err) {
+		t.Fatalf("stale.txt should not be written after TTL expiry")
+	}
+
+	// Another viewer can now reuse xferID cleanly
+	handlePrepareSave("fresh.txt", "viewer-fresh", xferID, conn)
+	var msg2 map[string]interface{}
+	if err := client.ReadJSON(&msg2); err != nil || msg2["action"] != "ready_for_data" || msg2["target_conn"] != "viewer-fresh" {
+		t.Fatalf("expected ready_for_data for viewer-fresh after expiry, got err=%v msg=%+v", err, msg2)
 	}
 }

@@ -81,10 +81,10 @@ type ctlChannel struct {
 	isHost    bool
 	sessionID string
 
-	mu      sync.Mutex
-	stream  string
-	seq     uint64
-	epoch   string // host: own stream id; viewer: learned host stream id
+	mu       sync.Mutex
+	stream   string
+	seq      uint64
+	epoch    string // host: own stream id; viewer: learned host stream id
 	streams  map[string]*ctlStreamState
 	clock    uint64
 	queue    []interface{} // viewer: messages waiting for the host epoch

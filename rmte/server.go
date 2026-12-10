@@ -92,9 +92,9 @@ type Session struct {
 	HostIP         string
 	HostInstanceID string
 	CreatedAt      time.Time
-	BytesRx   uint64
-	BytesTx   uint64
-	FileBytes uint64
+	BytesRx        uint64
+	BytesTx        uint64
+	FileBytes      uint64
 }
 
 const maxViewersPerSession = 50

@@ -199,4 +199,3 @@ func mustAcquireSessionLock(sessionID string) *sessionLock {
 	}
 	return lock
 }
-

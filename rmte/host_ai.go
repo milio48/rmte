@@ -14,14 +14,19 @@ import (
 	"time"
 )
 
+// ephemeralExecSlots caps concurrent tab:"new" executions so one bot
+// cannot exhaust tab ids or host resources; the persistent [AI] tab is
+// already serialised by aiExecMutex.
+var ephemeralExecSlots = make(chan struct{}, 4)
+
 var (
-	aiTabMu                sync.Mutex
-	aiExecMutex            sync.Mutex
-	aiTabID                byte = 0
-	aiTabActive            bool
-	aiAnsiRegex            = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(\x07|\x1b\\)|\x1b[()][A-Z0-9]|\r`)
-	aiShellPromptPrefix    = regexp.MustCompile(`^(?:(?:sh|ash|dash|bash|zsh)(?:-[0-9.]+)?[$#%>]\s+)+`)
-	aiShellPromptOnlyLine  = regexp.MustCompile(`^(?:\s*(?:sh|ash|dash|bash|zsh)(?:-[0-9.]+)?[$#%>]\s*)+$`)
+	aiTabMu               sync.Mutex
+	aiExecMutex           sync.Mutex
+	aiTabID               byte = 0
+	aiTabActive           bool
+	aiAnsiRegex           = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(\x07|\x1b\\)|\x1b[()][A-Z0-9]|\r`)
+	aiShellPromptPrefix   = regexp.MustCompile(`^(?:(?:sh|ash|dash|bash|zsh)(?:-[0-9.]+)?[$#%>]\s+)+`)
+	aiShellPromptOnlyLine = regexp.MustCompile(`^(?:\s*(?:sh|ash|dash|bash|zsh)(?:-[0-9.]+)?[$#%>]\s*)+$`)
 )
 
 func stripANSI(in []byte) string {
@@ -414,6 +419,19 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 
 	tabMode, _ := ctrl["tab"].(string)
 	if strings.EqualFold(strings.TrimSpace(tabMode), "new") {
+		select {
+		case ephemeralExecSlots <- struct{}{}:
+			defer func() { <-ephemeralExecSlots }()
+		default:
+			conn.WriteJSON(map[string]interface{}{
+				"type":        "control",
+				"action":      "ai_exec_result",
+				"target_conn": targetConn,
+				"error":       "Too many concurrent ephemeral exec tabs; retry shortly",
+				"exit_code":   1,
+			})
+			return
+		}
 		newID, ok := allocTabID()
 		if !ok {
 			conn.WriteJSON(map[string]interface{}{

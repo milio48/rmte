@@ -18,7 +18,8 @@ import (
 // too far behind (queue full) or misses the deadline is disconnected.
 type SafeConn struct {
 	*websocket.Conn
-	mu sync.Mutex
+	mu     sync.Mutex
+	sealMu sync.Mutex // serializes ctl.seal + enqueue without contending on socket write mu
 	// ctl, when set, seals every WriteJSON in an end-to-end control envelope.
 	// It is attached only after the relay handshake, which stays plaintext.
 	ctl *ctlChannel
@@ -109,6 +110,19 @@ func (c *SafeConn) WriteMessage(messageType int, data []byte) error {
 
 func (c *SafeConn) WriteJSON(v interface{}) error {
 	if c.out != nil {
+		if c.ctl != nil {
+			// Seal and enqueue under sealMu so sequence numbers enter the queue
+			// in order without ever blocking on socket-write mu.
+			c.sealMu.Lock()
+			payload, err := c.ctl.seal(v)
+			if err != nil || payload == nil {
+				c.sealMu.Unlock()
+				return err
+			}
+			err = c.enqueue(websocket.TextMessage, payload)
+			c.sealMu.Unlock()
+			return err
+		}
 		data, err := json.Marshal(v)
 		if err != nil {
 			return err
@@ -121,7 +135,9 @@ func (c *SafeConn) WriteJSON(v interface{}) error {
 		return c.Conn.WriteJSON(v)
 	}
 	// Seal under the write lock so sequence numbers hit the wire in order.
+	c.sealMu.Lock()
 	payload, err := c.ctl.seal(v)
+	c.sealMu.Unlock()
 	if err != nil || payload == nil {
 		return err
 	}
