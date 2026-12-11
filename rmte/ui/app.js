@@ -14,7 +14,7 @@ let overflowMenuOpen = false;
 let activePeerCount = 0;
 
 // Auto-reconnect state
-let isConnected = false, manualDisconnect = false;
+let isConnected = false, manualDisconnect = false, hasCompletedAuth = false, hostConnected = false;
 let reconnectAttempt = 0, reconnectTimer = null, reconnectCountdown = null;
 const RECONNECT_BASE = 2000, RECONNECT_MAX = 30000;
 let waitingForFileData = false, pendingFileBytes = null, pendingSaveSnapshot = null, pendingEditorPath = null;
@@ -1032,15 +1032,39 @@ function toggleTheme(){
 applyTheme(getSavedTheme());
 
 // ===== CONNECTION =====
+function detachSocketHandlers(sock){
+    if(!sock) return;
+    sock.onopen = null;
+    sock.onmessage = null;
+    sock.onclose = null;
+    sock.onerror = null;
+}
+
+function clearReconnectTimersOnly(){
+    if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
+    if(reconnectCountdown){clearInterval(reconnectCountdown);reconnectCountdown=null;}
+}
+
+function clearReconnectTimer(){
+    clearReconnectTimersOnly();
+    reconnectAttempt=0;
+}
+
 async function connect() {
     const server=document.getElementById('server').value, sessionId=document.getElementById('sessionId').value;
     const password=document.getElementById('password').value, uname=document.getElementById('username').value.trim();
-    hideError(); clearReconnectTimer();
+    hideError(); clearReconnectTimersOnly();
     if(!sessionId||!password){showError('Session ID and Password required');return;}
     const btn=document.getElementById('connect-btn'); btn.innerText='Connecting...'; btn.disabled=true;
     myUsername=uname||('Web-'+Math.random().toString(36).slice(2,6).toUpperCase());
     manualDisconnect=false;
-    if(ws){try{ws.close();}catch(e){}}
+    let authErrorShown=false;
+    if(ws){
+        const oldWs=ws;
+        ws=null;
+        detachSocketHandlers(oldWs);
+        try{oldWs.close();}catch(e){}
+    }
     try {
         btn.innerText='Deriving key...';
         const keys=await deriveSessionKeys(password,sessionId);
@@ -1048,35 +1072,52 @@ async function connect() {
         rawAesKeyBytes=keys.preview;
         ctl=newCtlState(sessionId);
         btn.innerText='Connecting...';
-        ws=new WebSocket(server); ws.binaryType='arraybuffer';
-        ws.onopen=()=>{
+        const sock=new WebSocket(server); sock.binaryType='arraybuffer';
+        ws=sock;
+        sock.onopen=()=>{
+            if(sock!==ws)return;
             _log.info('WS connected');
             sendRaw(JSON.stringify({type:'auth',role:'viewer',session_id:sessionId,viewer_id:myViewerId,viewer_name:myUsername,auth_token:keys.authToken,protocol_version:'0.8',client:'web'}));
             startPing();
         };
-        ws.onclose=e=>{
-            _log.warn('WS closed',{code:e.code});
+        sock.onclose=e=>{
+            if(sock!==ws)return;
+            _log.warn('WS closed',{code:e.code,reason:e.reason});
             stopPing();
             if(fileOpBusy) failFileOp('connection closed');
-            const s=document.getElementById('sb-connection');
-            if(s){s.innerText='● Disconnected';s.style.color='#f85149';}
-            if(isConnected&&!manualDisconnect){scheduleReconnect();}
+            const wasConnected=isConnected;
             isConnected=false;
+            hostConnected=false;
+            const s=document.getElementById('sb-connection');
+            if(s){s.innerText='● Disconnected';s.style.color='var(--color-red)';}
+            if(!wasConnected && !hasCompletedAuth){
+                btn.innerText='Establish Connection';
+                btn.disabled=false;
+                if(!manualDisconnect && !authErrorShown){
+                    const reason=e.reason||(e.code===1006?'Connection closed before authentication (relay unreachable or host offline).':`Connection closed (code ${e.code}).`);
+                    showError(reason);
+                }
+                return;
+            }
+            if(!manualDisconnect){
+                scheduleReconnect();
+            }
         };
-        ws.onerror=()=>{
+        sock.onerror=()=>{
+            if(sock!==ws)return;
             _log.err('WS error');
-            if(!isConnected){
+            if(!isConnected && !hasCompletedAuth){
                 const isWss = (server||'').toLowerCase().startsWith('wss://');
                 const msg = isWss
                     ? 'Connection failed. If using a self-signed WSS relay, open the server URL in a browser tab first to accept the certificate.'
                     : 'Connection failed. Please verify server address and network.';
                 showError(msg);
+                authErrorShown=true;
                 btn.innerText='Establish Connection';
                 btn.disabled=false;
             }
         };
-        const sock=ws;
-        ws.onmessage=e=>{rxChain=rxChain.then(async()=>{
+        sock.onmessage=e=>{rxChain=rxChain.then(async()=>{
             if(sock!==ws)return;
             try{typeof e.data==='string'?await onText(e.data):await onBinary(new Uint8Array(e.data));}catch(err){_log.err('msg handler',err);}
         });};
@@ -1096,13 +1137,13 @@ function stopPing(){
 }
 
 function scheduleReconnect(){
+    clearReconnectTimersOnly();
     reconnectAttempt++;
     const delay=Math.min(RECONNECT_BASE*Math.pow(2,reconnectAttempt-1),RECONNECT_MAX);
     _log.info(`Reconnecting in ${delay/1000}s (attempt ${reconnectAttempt})...`);
     const s=document.getElementById('sb-connection');
     let remaining=Math.ceil(delay/1000);
-    if(s)s.innerText=`● Reconnecting in ${remaining}s...`;
-    clearInterval(reconnectCountdown);
+    if(s){s.innerText=`● Reconnecting in ${remaining}s...`;s.style.color='var(--color-orange)';}
     reconnectCountdown=setInterval(()=>{
         remaining--;
         if(remaining>0&&s)s.innerText=`● Reconnecting in ${remaining}s...`;
@@ -1111,12 +1152,6 @@ function scheduleReconnect(){
         clearInterval(reconnectCountdown);reconnectCountdown=null;
         if(!manualDisconnect)connect();
     },delay);
-}
-
-function clearReconnectTimer(){
-    if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
-    if(reconnectCountdown){clearInterval(reconnectCountdown);reconnectCountdown=null;}
-    reconnectAttempt=0;
 }
 
 function sendRaw(d){if(ws&&ws.readyState===1)ws.send(d);else _log.err('WS not open');}
@@ -1238,7 +1273,9 @@ async function sendDataChannel(plain){
 async function onJson(msg) {
     _log.in(msg.action||msg.type,msg);
     if(msg.type==='auth_success'){
-        isConnected=true; reconnectAttempt=0;
+        const wasReconnect = hasCompletedAuth;
+        isConnected=true; hasCompletedAuth=true; hostConnected=true;
+        clearReconnectTimer();
         document.getElementById('setup').style.display='none';
         document.getElementById('terminal-container').style.display='flex';
         if(window.innerWidth <= 768){
@@ -1259,9 +1296,19 @@ async function onJson(msg) {
                 history.replaceState(null, '', curUrl.toString());
             }
         } catch(e) {}
-        const s=document.getElementById('sb-connection');if(s){s.innerText='● Connected';s.style.color='#3fb950';}
+        const s=document.getElementById('sb-connection');
+        if(s){s.innerText='● Connected';s.style.color='var(--color-green)';s.title='Connected (latency warning >= 250ms, high >= 400ms)';}
+        // Tag pre-existing chat messages so reconnect history merge inserts before new live messages.
+        const chatBox=document.getElementById('chat-messages');
+        if(chatBox){chatBox.querySelectorAll('.chat-msg').forEach(el=>{el.dataset.preReconnect='1';});}
         // Reset any file-op state left over from a previous connection.
         resetFileOpState();
+        if(!wasReconnect){
+            restoreLayoutState();
+        } else if(fileManagerOpen){
+            requestDir(currentFilePath);
+        }
+        updateWorkbenchCollapseState();
         sendJson({type:'control',action:CTL_HELLO});
         sendJson({type:'control',action:'unfocus',viewer_id:myViewerId,viewer_name:myUsername});
         sendJson({type:'control',action:'get_tabs'});
@@ -1271,20 +1318,68 @@ async function onJson(msg) {
         setTimeout(initDragAndDrop, 200);
         return;
     }
-    if(msg.type==='error'){showError(msg.message);document.getElementById('connect-btn').innerText='Connect';document.getElementById('connect-btn').disabled=false;return;}
+    if(msg.type==='error'){
+        showError(msg.message);
+        const btn=document.getElementById('connect-btn');
+        if(btn){btn.innerText='Establish Connection';btn.disabled=false;}
+        return;
+    }
     if(msg.type!=='control')return;
     switch(msg.action){
         case'pong':{
+            if(!hostConnected)break;
             const lat=Math.max(1,Date.now()-(msg.t||Date.now()));
             const s=document.getElementById('sb-connection');
             if(s){
                 s.innerText=`● Connected (${lat}ms)`;
-                s.style.color=lat<100?'var(--color-green)':(lat<300?'var(--color-orange)':'var(--color-red)');
+                s.style.color=lat<250?'var(--color-green)':(lat<400?'var(--color-orange)':'var(--color-red)');
+                s.title=`Connected (latency: ${lat}ms; warning >= 250ms, high >= 400ms)`;
             }
             break;
         }
+        case'host_status':{
+            const s=document.getElementById('sb-connection');
+            if(msg.status==='disconnected'){
+                hostConnected=false;
+                if(s){
+                    s.innerText='● Host Offline';
+                    s.style.color='var(--color-orange)';
+                    s.title=msg.message||'Host disconnected. Waiting for host to reconnect...';
+                }
+                showToast(msg.message||'Host disconnected. Waiting for reconnect...');
+            } else if(msg.status==='connected'){
+                hostConnected=true;
+                if(s){
+                    s.innerText='● Connected';
+                    s.style.color='var(--color-green)';
+                    s.title=msg.message||'Host reconnected';
+                }
+                showToast(msg.message||'Host reconnected');
+            }
+            break;
+        }
+        case'session_closed':{
+            hostConnected=false;
+            manualDisconnect=true;
+            isConnected=false;
+            clearReconnectTimersOnly();
+            stopPing();
+            const s=document.getElementById('sb-connection');
+            if(s){
+                s.innerText='● Session Closed';
+                s.style.color='var(--color-red)';
+                s.title=msg.message||'Session closed by host';
+            }
+            showToast(msg.message||'Session closed by host');
+            break;
+        }
         case'tabs_list':{const t=msg.tabs||[];const titles=msg.titles||{};t.forEach(id=>addTermTabBtn(id,titles[id]||titles[String(id)]));if(t.length>0){const firstTab=t.includes(0)?0:t[0];if(!terminals[firstTab])initTerminal(firstTab);setTimeout(()=>switchToTab('term-'+firstTab),50);}break;}
-        case'tab_created':addTermTabBtn(msg.tab_id, msg.title);break;
+        case'tab_created':{
+            addTermTabBtn(msg.tab_id, msg.title);
+            if(!terminals[msg.tab_id]) initTerminal(msg.tab_id);
+            activateTerminalTab('term-' + msg.tab_id);
+            break;
+        }
         case'tab_deleted':removeTermTab(msg.tab_id);break;
         case'sync_data':{const b=Uint8Array.from(atob(msg.data),c=>c.charCodeAt(0));await onBinary(b);}break;
         case'presence':updatePresence(msg.tabs, msg.bot_viewers, msg.viewers);break;
@@ -1292,35 +1387,46 @@ async function onJson(msg) {
             const cm=document.getElementById('chat-messages');
             if(cm){
                 const history = msg.history || [];
-                const existing = cm.querySelectorAll('.chat-msg');
+                const existing = Array.from(cm.querySelectorAll('.chat-msg'));
                 if(history.length === 0 && existing.length === 0){
                     cm.innerHTML=`<div class="chat-empty-state"><div class="chat-empty-icon">${svgIcon('messageSquare', { size: 32 })}</div><div class="chat-empty-title">Session Chat</div><div class="chat-empty-sub">Messages are end-to-end encrypted and shared live with all Web and CLI collaborators.</div></div>`;
                 } else if(history.length > 0) {
                     const empty = cm.querySelector('.chat-empty-state');
                     if(empty) empty.remove();
                     if(existing.length === 0){
-                        history.forEach(m=>appendChat(m.sender,m.message,m.time));
+                        history.forEach(m=>appendChat(m.sender,m.message,m.time,{quiet:true,id:m.id,viewerId:m.viewer_id}));
                     } else {
-                        const seen = new Set();
+                        const existingIds = new Set();
+                        const seenCounts = new Map();
                         existing.forEach(el => {
-                            const s = el.querySelector('.chat-msg-sender')?.innerText || '';
-                            const t = el.querySelector('.chat-msg-time')?.innerText || '';
-                            const b = el.querySelector('.chat-msg-body')?.innerText || '';
-                            seen.add(`${t}|${s}|${b}`);
-                        });
-                        const firstMsg = existing[0];
-                        history.forEach(m => {
-                            const key = `${m.time||''}|${m.sender||''}|${m.message||''}`;
-                            if(!seen.has(key)){
-                                appendChat(m.sender, m.message, m.time, firstMsg);
+                            const mid = el.dataset && el.dataset.chatId;
+                            if(mid) existingIds.add(mid);
+                            let key = el.dataset && el.dataset.chatKey;
+                            if(!key){
+                                const s = el.querySelector('.chat-msg-sender')?.innerText || '';
+                                const t = el.querySelector('.chat-msg-time')?.innerText || '';
+                                const b = el.querySelector('.chat-msg-body')?.innerText || '';
+                                key = `${t}|${s}|${b}`;
                             }
+                            seenCounts.set(key, (seenCounts.get(key) || 0) + 1);
+                        });
+                        const liveAnchor = existing.find(el => !(el.dataset && el.dataset.preReconnect === '1')) || null;
+                        history.forEach(m => {
+                            if(m.id && existingIds.has(m.id)) return;
+                            const key = `${m.time||''}|${m.sender||''}|${m.message||''}`;
+                            const cnt = seenCounts.get(key) || 0;
+                            if(cnt > 0){
+                                seenCounts.set(key, cnt - 1);
+                                return;
+                            }
+                            appendChat(m.sender, m.message, m.time, {beforeEl:liveAnchor,quiet:true,id:m.id,viewerId:m.viewer_id});
                         });
                     }
                 }
             }
             break;
         }
-        case'chat':appendChat(msg.sender,msg.message,msg.time);break;
+        case'chat':appendChat(msg.sender,msg.message,msg.time,{id:msg.id,viewerId:msg.viewer_id});break;
         case'preview_open_result':{
             const w=previewOpenWaiters.get(msg.port);
             if(w){clearTimeout(w.timer);previewOpenWaiters.delete(msg.port);msg.ok?w.resolve():w.reject(new Error(msg.message||'refused by host'));}
@@ -1461,11 +1567,30 @@ async function onBinary(raw) {
 // Separates Editor Tabs (upper pane) from Terminal Tabs (dock panel)
 function activeTabId(){ return activeEditorTab || activeTerminalTab; }
 
+function updateTabBarOverflow(el){
+    if(!el) return;
+    const hasOverflow = (el.scrollWidth || 0) > (el.clientWidth || 0) + 2;
+    const notAtEnd = (el.scrollLeft || 0) + (el.clientWidth || 0) < (el.scrollWidth || 0) - 2;
+    el.classList.toggle('has-right-overflow', hasOverflow && notAtEnd);
+}
+
+function updateWorkbenchCollapseState(){
+    const mainArea = document.getElementById('main-area');
+    const wbTop = document.getElementById('workbench-top');
+    const hasFiles = Object.keys(editorTabs).length > 0;
+    const hideTop = !hasFiles && !webPreviewOpen && !terminalPanelHidden;
+    if(mainArea) mainArea.classList.toggle('workbench-no-top', hideTop);
+    if(wbTop) wbTop.classList.toggle('editor-collapsed', !hasFiles && webPreviewOpen);
+}
+
 function updateEditorEmptyState(){
     const emptyState = document.getElementById('editor-empty-state');
-    if(!emptyState) return;
     const hasFiles = Object.keys(editorTabs).length > 0;
-    emptyState.style.display = hasFiles ? 'none' : 'flex';
+    if(emptyState) emptyState.style.display = hasFiles ? 'none' : 'flex';
+    updateWorkbenchCollapseState();
+    const etEl = document.getElementById('editor-tabs');
+    if(etEl) updateTabBarOverflow(etEl);
+    setTimeout(refitActive, 50);
 }
 
 function switchToTab(id){
@@ -1864,7 +1989,12 @@ function addTermTabBtn(tabId, customTitle){
     };
     c.appendChild(icon); c.appendChild(content); c.appendChild(close);
     const parentTabs = document.getElementById('terminal-tabs');
-    if(parentTabs) parentTabs.appendChild(c);
+    if(parentTabs){
+        parentTabs.appendChild(c);
+        parentTabs.onscroll = () => updateTabBarOverflow(parentTabs);
+        parentTabs.scrollLeft = parentTabs.scrollWidth;
+        updateTabBarOverflow(parentTabs);
+    }
 }
 
 function removeTermTab(tabId){
@@ -1921,6 +2051,8 @@ function checkDirty(id){
     const isDirty = isEditorDirty(et);
     const tabEl = document.getElementById('tab-' + CSS.escape(id));
     if(tabEl) tabEl.classList.toggle('dirty', isDirty);
+    const contEl = document.getElementById('content-' + CSS.escape(id));
+    if(contEl) contEl.classList.toggle('is-dirty', isDirty);
 }
 
 function ensureBlobUrlForTab(tabState, overrideBytes, overrideMime){
@@ -2664,6 +2796,7 @@ function toggleFileManager(force){
     const b=document.getElementById('toggle-files-btn');
     if(b)b.classList.toggle('active',fileManagerOpen);
     if(fileManagerOpen)requestDir(currentFilePath);
+    saveLayoutState();
     updateDrawerBackdrop();
     setTimeout(refitActive,100);
 }
@@ -3404,22 +3537,68 @@ function updatePresence(tabs, botViewers, viewers){
     activePeerCount = peerCount;
     updateOverflowBadge();
 }
+function saveLayoutState(){
+    try {
+        const sid = (document.getElementById('sessionId')?.value || sessionStorage.getItem('rmte_active_session') || '').trim();
+        if(!sid) return;
+        const wsEl = document.getElementById('workspace');
+        const state = {
+            fileManagerOpen: Boolean(fileManagerOpen),
+            sidebarCollapsed: wsEl ? wsEl.classList.contains('sidebar-collapsed') : false,
+            currentSidebarTab: currentSidebarTab || 'collab'
+        };
+        sessionStorage.setItem('rmte_layout_' + sid, JSON.stringify(state));
+    } catch(e) {}
+}
+
+function restoreLayoutState(){
+    try {
+        const sid = (document.getElementById('sessionId')?.value || sessionStorage.getItem('rmte_active_session') || '').trim();
+        if(!sid) return;
+        const raw = sessionStorage.getItem('rmte_layout_' + sid);
+        if(!raw) return;
+        const state = JSON.parse(raw);
+        const isMobile = window.innerWidth <= 768;
+        if(!isMobile && typeof state.fileManagerOpen === 'boolean' && state.fileManagerOpen !== fileManagerOpen){
+            toggleFileManager(state.fileManagerOpen);
+        }
+        const wsEl = document.getElementById('workspace');
+        if(!isMobile && wsEl){
+            if(state.sidebarCollapsed){
+                closeSidebarDrawer();
+            } else if(state.currentSidebarTab){
+                wsEl.classList.remove('sidebar-collapsed');
+                switchSidebarTab(state.currentSidebarTab);
+            }
+        }
+    } catch(e) {}
+}
+
 function handleChatKey(e){if(e.key==='Enter')sendChatMessage();}
 function sendChatMessage(){
     const i=document.getElementById('chat-input'),t=(i.value||'').trim();
     if(!t)return;
-    sendJson({type:'control',action:'chat',sender:myUsername,message:t,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});
+    if(!ws || ws.readyState !== 1 || !isConnected){
+        showToast('Not connected — message not sent');
+        if(i && i.focus) i.focus();
+        return;
+    }
+    const msgId='cmsg-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7);
+    sendJson({type:'control',action:'chat',id:msgId,viewer_id:myViewerId,sender:myUsername,message:t,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});
     i.value='';
 }
-function appendChat(sender,msg,time,beforeEl){
+function appendChat(sender,msg,time,opts){
     const c=document.getElementById('chat-messages');
     if(!c)return;
+    const o = (opts && (opts.tagName || opts.nodeType)) ? { beforeEl: opts } : (opts || {});
     const empty=c.querySelector('.chat-empty-state');
     if(empty)empty.remove();
 
-    const isSelf=sender===myUsername;
+    const isSelf = Boolean((o.viewerId && o.viewerId === myViewerId) || sender === myUsername);
     const el=document.createElement('div');
     el.className=`chat-msg ${isSelf?'self':'other'}`;
+    if(o.id) el.dataset.chatId = String(o.id);
+    el.dataset.chatKey = `${time||''}|${sender||''}|${msg||''}`;
     el.innerHTML=`
         <div class="chat-msg-header">
             <span class="chat-msg-sender${isSelf?' self':''}">${esc(sender)}</span>
@@ -3427,16 +3606,16 @@ function appendChat(sender,msg,time,beforeEl){
         </div>
         <div class="chat-msg-body">${esc(msg)}</div>
     `;
-    if(beforeEl){
-        c.insertBefore(el, beforeEl);
+    if(o.beforeEl){
+        c.insertBefore(el, o.beforeEl);
     } else {
         c.appendChild(el);
+        c.scrollTop=c.scrollHeight;
     }
-    c.scrollTop=c.scrollHeight;
 
-    const ws=document.getElementById('workspace');
-    const isSidebarHidden=ws&&ws.classList.contains('sidebar-collapsed');
-    if(currentSidebarTab!=='chat'||isSidebarHidden){
+    const wsEl=document.getElementById('workspace');
+    const isSidebarHidden=wsEl&&wsEl.classList.contains('sidebar-collapsed');
+    if(!o.quiet && !isSelf && (currentSidebarTab!=='chat'||isSidebarHidden)){
         unreadChatCount++;
         const badge=document.getElementById('chat-badge');
         if(badge){
@@ -3448,6 +3627,7 @@ function appendChat(sender,msg,time,beforeEl){
             topBadge.innerText=unreadChatCount>99?'99+':unreadChatCount;
             topBadge.style.display='inline-flex';
         }
+        updateOverflowBadge();
     }
 }
 
@@ -3484,6 +3664,11 @@ function switchSidebarTab(tabName){
         if(b) b.style.display = 'none';
         const tb = document.getElementById('activity-badge-top');
         if(tb) tb.style.display = 'none';
+        const al = document.getElementById('activity-list');
+        if(al){
+            al.scrollTop = al.scrollHeight;
+            requestAnimationFrame(() => { al.scrollTop = al.scrollHeight; });
+        }
     }
     if(tabName === 'chat'){
         unreadChatCount = 0;
@@ -3494,6 +3679,7 @@ function switchSidebarTab(tabName){
         const ci = document.getElementById('chat-input');
         if(ci) setTimeout(() => ci.focus(), 60);
     }
+    saveLayoutState();
     updateOverflowBadge();
     updateDrawerBackdrop();
     setTimeout(refitActive, 50);
@@ -3542,6 +3728,7 @@ function toggleSidebar(preferredTab){
     }
     updateOverflowBadge();
     updateDrawerBackdrop();
+    saveLayoutState();
     setTimeout(refitActive, 200);
 }
 
@@ -3675,18 +3862,24 @@ function exportActivityLog(){
     document.body.removeChild(a);
     showToast('Activity log exported!');
 }
-function disconnectSession(){
+async function disconnectSession(){
+    if(isConnected){
+        const ok = await uiConfirm('Disconnect from this session?', { title: 'Disconnect Session', okText: 'Disconnect', danger: true });
+        if(!ok) return;
+    }
     manualDisconnect=true;
+    hasCompletedAuth=false;
+    hostConnected=false;
     clearReconnectTimer();
     stopPing();
     const sid=document.getElementById('sessionId').value||sessionStorage.getItem('rmte_active_session');
     if(sid)clearSessionAutoconnect(sid);
-    if(ws)ws.close();
-    try {
-        const curUrl = new URL(window.location.href);
-        curUrl.searchParams.delete('session');
-        history.replaceState(null, '', curUrl.pathname + (curUrl.search ? curUrl.search : ''));
-    } catch(e) {}
+    if(ws){
+        const oldWs=ws;
+        ws=null;
+        detachSocketHandlers(oldWs);
+        try{oldWs.close();}catch(e){}
+    }
     location.reload();
 }
 function showError(m){const e=document.getElementById('setup-error');e.style.display='block';e.innerText=m;}
@@ -4352,6 +4545,7 @@ function hideTerminalPanel(hidden) {
         localStorage.setItem('rmte_terminal_hidden', terminalPanelHidden ? 'true' : 'false');
     } catch(e) {}
 
+    updateWorkbenchCollapseState();
     setTimeout(refitActive, 50);
 }
 
@@ -4524,6 +4718,7 @@ function toggleWebPreview(force) {
     if (btn) btn.classList.toggle('active', webPreviewOpen);
     if (mainArea) mainArea.classList.toggle('preview-active', webPreviewOpen);
     if (wbTop) wbTop.classList.toggle('preview-active', webPreviewOpen);
+    updateWorkbenchCollapseState();
 
     // On mobile, opening preview switches view to workbench-top (preview pane)
     if (window.innerWidth <= 768) {
