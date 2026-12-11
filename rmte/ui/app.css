@@ -1256,10 +1256,34 @@ button:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
     font-weight: 500;
     font-family: var(--font-body);
 }
-.editor-bar .editor-save:hover {
+.editor-bar .editor-save:hover:not(:disabled) {
     background: oklch(72% 0.17 155 / 0.08);
     color: var(--color-green);
     border-color: oklch(72% 0.17 155 / 0.3);
+}
+.editor-bar .editor-save:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+.editor-readonly-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    padding: 6px var(--space-sm);
+    background: oklch(78% 0.15 75 / 0.12);
+    border-bottom: 1px solid oklch(78% 0.15 75 / 0.3);
+    color: var(--color-ink);
+    font-size: var(--text-xs);
+    flex-shrink: 0;
+}
+.binary-preview-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+    margin-top: var(--space-xs);
+    flex-wrap: wrap;
+    justify-content: center;
 }
 
 .editor-textarea {
