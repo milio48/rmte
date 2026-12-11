@@ -645,16 +645,10 @@ func runHost(opts HostOptions) {
 					})
 
 					presenceMutex.Lock()
-					tabsPresence := buildTabsPresence(presenceMap)
-					botViewers := buildBotViewers(presenceMap)
+					presenceMsg := buildPresenceMessage(presenceMap)
 					presenceMutex.Unlock()
 
-					conn.WriteJSON(map[string]interface{}{
-						"type":        "control",
-						"action":      "presence",
-						"tabs":        tabsPresence,
-						"bot_viewers": botViewers,
-					})
+					conn.WriteJSON(presenceMsg)
 				case "request_new_tab":
 					newID, ok := allocTabID()
 					if !ok {
@@ -735,19 +729,15 @@ func runHost(opts HostOptions) {
 					isBot, _ := ctrl["is_bot"].(bool)
 
 					presenceMutex.Lock()
-					tabsPresence, botViewers, eventName, eventUser, shouldLog := applyPresenceTransitionWithBot(presenceMap, "set_focus", viewerID, viewerName, tabID, isBot)
+					_, _, eventName, eventUser, shouldLog := applyPresenceTransitionWithBot(presenceMap, "set_focus", viewerID, viewerName, tabID, isBot)
+					presenceMsg := buildPresenceMessage(presenceMap)
 					presenceMutex.Unlock()
 
 					if shouldLog {
 						logEvent(conn, eventName, eventUser, fmt.Sprintf("User %s joined", eventUser))
 					}
 
-					conn.WriteJSON(map[string]interface{}{
-						"type":        "control",
-						"action":      "presence",
-						"tabs":        tabsPresence,
-						"bot_viewers": botViewers,
-					})
+					conn.WriteJSON(presenceMsg)
 				case "get_events":
 					targetConn, _ := ctrl["target_conn"].(string)
 					eventHistoryMu.RLock()
@@ -775,36 +765,28 @@ func runHost(opts HostOptions) {
 					isBot, _ := ctrl["is_bot"].(bool)
 
 					presenceMutex.Lock()
-					tabsPresence, botViewers, eventName, eventUser, shouldLog := applyPresenceTransitionWithBot(presenceMap, "unfocus", viewerID, viewerName, lobbyTabID, isBot)
+					_, _, eventName, eventUser, shouldLog := applyPresenceTransitionWithBot(presenceMap, "unfocus", viewerID, viewerName, lobbyTabID, isBot)
+					presenceMsg := buildPresenceMessage(presenceMap)
 					presenceMutex.Unlock()
 
 					if shouldLog {
 						logEvent(conn, eventName, eventUser, fmt.Sprintf("User %s joined", eventUser))
 					}
 
-					conn.WriteJSON(map[string]interface{}{
-						"type":        "control",
-						"action":      "presence",
-						"tabs":        tabsPresence,
-						"bot_viewers": botViewers,
-					})
+					conn.WriteJSON(presenceMsg)
 				case "viewer_disconnected":
 					viewerID, _ := ctrl["viewer_id"].(string)
 
 					presenceMutex.Lock()
-					tabsPresence, botViewers, eventName, eventUser, shouldLog := applyPresenceTransitionWithBot(presenceMap, "viewer_disconnected", viewerID, "", 0, false)
+					_, _, eventName, eventUser, shouldLog := applyPresenceTransitionWithBot(presenceMap, "viewer_disconnected", viewerID, "", 0, false)
+					presenceMsg := buildPresenceMessage(presenceMap)
 					presenceMutex.Unlock()
 
 					if shouldLog {
 						logEvent(conn, eventName, eventUser, fmt.Sprintf("User %s disconnected", eventUser))
 					}
 
-					conn.WriteJSON(map[string]interface{}{
-						"type":        "control",
-						"action":      "presence",
-						"tabs":        tabsPresence,
-						"bot_viewers": botViewers,
-					})
+					conn.WriteJSON(presenceMsg)
 				case "chat":
 					appendHostChatHistory(ctrl)
 					// The relay can no longer read chat, so the host fans it out.
@@ -1856,6 +1838,39 @@ func buildTabsPresence(pMap map[string]ViewersPresence) map[string][]string {
 		tabsPresence[tabKey] = append(tabsPresence[tabKey], p.ViewerName)
 	}
 	return tabsPresence
+}
+
+type PresenceViewer struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	TabID byte   `json:"tab_id"`
+	IsBot bool   `json:"is_bot,omitempty"`
+}
+
+func buildPresenceViewers(pMap map[string]ViewersPresence) []PresenceViewer {
+	viewers := make([]PresenceViewer, 0, len(pMap))
+	for id, p := range pMap {
+		viewers = append(viewers, PresenceViewer{
+			ID:    id,
+			Name:  p.ViewerName,
+			TabID: p.TabID,
+			IsBot: p.IsBot,
+		})
+	}
+	sort.Slice(viewers, func(i, j int) bool {
+		return viewers[i].ID < viewers[j].ID
+	})
+	return viewers
+}
+
+func buildPresenceMessage(pMap map[string]ViewersPresence) map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "control",
+		"action":      "presence",
+		"tabs":        buildTabsPresence(pMap),
+		"bot_viewers": buildBotViewers(pMap),
+		"viewers":     buildPresenceViewers(pMap),
+	}
 }
 
 func buildBotViewers(pMap map[string]ViewersPresence) []string {

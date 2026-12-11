@@ -41,6 +41,40 @@ const LANG_MAP = {go:'Go',js:'JavaScript',ts:'TypeScript',py:'Python',rs:'Rust',
 
 function basename(p){if(!p)return'';return p.replace(/\\/g,'/').split('/').filter(Boolean).pop()||p;}
 
+function normalizeDisplayPath(p){
+    if(!p) return '/';
+    let s = String(p).replace(/\\/g, '/');
+    let prefix = '';
+    const driveMatch = s.match(/^([a-zA-Z]:)(\/.*)?$/);
+    if(driveMatch){
+        prefix = driveMatch[1] + '/';
+        s = driveMatch[2] || '';
+    } else if(s.startsWith('/')){
+        prefix = '/';
+    }
+    const stack = [];
+    for(const part of s.split('/')){
+        if(!part || part === '.') continue;
+        if(part === '..'){
+            if(stack.length > 0 && stack[stack.length - 1] !== '..'){
+                stack.pop();
+            } else if(!prefix){
+                stack.push('..');
+            }
+        } else {
+            stack.push(part);
+        }
+    }
+    if(prefix) return prefix + stack.join('/');
+    if(stack.length === 0) return './';
+    return stack.join('/');
+}
+
+function isFilesystemRoot(p){
+    const norm = normalizeDisplayPath(p);
+    return norm === '/' || /^[a-zA-Z]:\/$/.test(norm);
+}
+
 function getFileExt(p){
     const fn = basename(p);
     const dot = fn.lastIndexOf('.');
@@ -997,7 +1031,7 @@ async function onJson(msg) {
         case'tab_created':addTermTabBtn(msg.tab_id, msg.title);break;
         case'tab_deleted':removeTermTab(msg.tab_id);break;
         case'sync_data':{const b=Uint8Array.from(atob(msg.data),c=>c.charCodeAt(0));await onBinary(b);}break;
-        case'presence':updatePresence(msg.tabs, msg.bot_viewers);break;
+        case'presence':updatePresence(msg.tabs, msg.bot_viewers, msg.viewers);break;
         case'chat_history':{
             const cm=document.getElementById('chat-messages');
             if(cm){
@@ -1060,21 +1094,30 @@ async function onJson(msg) {
             }
             _log.info('Saved',msg);
             const snap=pendingSaveSnapshot;
-            const p=(snap&&(!msg.path||snap.path===msg.path))?snap.path:(msg.path||pendingEditorPath);
+            const p=normalizeDisplayPath((snap&&(!msg.path||normalizeDisplayPath(snap.path)===normalizeDisplayPath(msg.path)))?snap.path:(msg.path||pendingEditorPath));
+            const savedBytes=typeof msg.size==='number'?msg.size:(snap?snap.bytes:null);
             const id='file:'+p;
             if(editorTabs[id]&&(editorTabs[id].cm||editorTabs[id].textarea)){
-                if(snap&&snap.path===p){
+                if(snap&&normalizeDisplayPath(snap.path)===p){
                     editorTabs[id].original=snap.text;
                 }
                 checkDirty(id);
             }
             setEditorStatus(p,'Saved ✓');
+            updateExplorerItemSize(p,savedBytes);
             requestDir(currentFilePath);
             fileOpDone();
             break;
         }
         case'file_created':case'dir_created':requestDir(currentFilePath);finishUpload();break;
-        case'file_renamed':case'file_deleted':requestDir(currentFilePath);break;
+        case'file_renamed':
+            if(msg.old_path&&msg.new_path)retargetEditorTabPath(msg.old_path,msg.new_path);
+            requestDir(currentFilePath);
+            break;
+        case'file_deleted':
+            if(msg.path)closeDeletedEditorTabs(msg.path);
+            requestDir(currentFilePath);
+            break;
         case'fm_error':{
             _log.err('FM: '+msg.message);
             const matchesCurrentTransfer = msg.transfer_id
@@ -1653,6 +1696,22 @@ function openEditorTab(path, text, opts = false){
     cont.className = 'editor-container';
     cont.style.display = 'none';
 
+    const tabState = {
+        id,
+        path,
+        cm: null,
+        textarea: null,
+        original: isText ? text : null,
+        wrapOverride: null,
+        cursorListener: null,
+        syntaxOverride: null,
+        readOnly: readOnlyBinary,
+        confirmBinarySave: readOnlyBinary,
+        rawBytes,
+        sizeBytes: byteLen
+    };
+    editorTabs[id] = tabState;
+
     // Bar
     const bar = document.createElement('div');
     bar.className = 'editor-bar';
@@ -1666,7 +1725,7 @@ function openEditorTab(path, text, opts = false){
             saveBtn.disabled = true;
             saveBtn.title = 'Read-only binary view — click Enable Editing to modify';
         }
-        saveBtn.onclick = () => saveEditor(id, path);
+        saveBtn.onclick = () => saveEditor(tabState.id, tabState.path);
         bar.appendChild(saveBtn);
     } else if(rawBytes){
         const dlBtn = document.createElement('button');
@@ -1674,7 +1733,7 @@ function openEditorTab(path, text, opts = false){
         dlBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download</span>`;
         dlBtn.title = 'Download file';
         dlBtn.onclick = () => {
-            const savedName = triggerBytesDownload(rawBytes, basename(path));
+            const savedName = triggerBytesDownload(tabState.rawBytes || rawBytes, basename(tabState.path));
             showToast(`Downloaded ${savedName}`);
         };
         bar.appendChild(dlBtn);
@@ -1689,12 +1748,10 @@ function openEditorTab(path, text, opts = false){
         unlockBtn.className = 'editor-btn-secondary';
         unlockBtn.innerText = 'Enable Editing';
         unlockBtn.onclick = () => {
-            const et = editorTabs[id];
-            if(!et) return;
-            et.readOnly = false;
-            et.confirmBinarySave = true;
-            if(et.cm) et.cm.setOption('readOnly', false);
-            if(et.textarea) et.textarea.readOnly = false;
+            tabState.readOnly = false;
+            tabState.confirmBinarySave = true;
+            if(tabState.cm) tabState.cm.setOption('readOnly', false);
+            if(tabState.textarea) tabState.textarea.readOnly = false;
             if(saveBtn){
                 saveBtn.disabled = false;
                 saveBtn.title = 'Save file (confirmation required)';
@@ -1720,15 +1777,16 @@ function openEditorTab(path, text, opts = false){
                     lineWrapping: window.innerWidth <= 768,
                     readOnly: readOnlyBinary
                 });
-                cmInstance.on('change', () => checkDirty(id));
+                cmInstance.on('change', () => checkDirty(tabState.id));
                 const cursorListener = () => {
-                    if (activeEditorTab === id) updateCursorStatus();
+                    if (activeEditorTab === tabState.id) updateCursorStatus();
                 };
                 cmInstance.on('cursorActivity', cursorListener);
                 cmInstance.on('focus', () => {
                     setActiveContext('editor');
                 });
-                editorTabs[id] = {path, cm: cmInstance, textarea: null, original: text, wrapOverride: null, cursorListener, syntaxOverride: null, readOnly: readOnlyBinary, confirmBinarySave: readOnlyBinary, rawBytes};
+                tabState.cm = cmInstance;
+                tabState.cursorListener = cursorListener;
             } catch(cmErr){
                 console.warn('CodeMirror failed to initialize, falling back to textarea:', cmErr);
                 cmInstance = null;
@@ -1748,18 +1806,18 @@ function openEditorTab(path, text, opts = false){
                     taInstance.selectionStart = taInstance.selectionEnd = s + 1;
                 }
             });
-            taInstance.addEventListener('input', () => checkDirty(id));
+            taInstance.addEventListener('input', () => checkDirty(tabState.id));
             taInstance.addEventListener('click', () => {
-                if (activeEditorTab === id) updateCursorStatus();
+                if (activeEditorTab === tabState.id) updateCursorStatus();
             });
             taInstance.addEventListener('keyup', () => {
-                if (activeEditorTab === id) updateCursorStatus();
+                if (activeEditorTab === tabState.id) updateCursorStatus();
             });
             taInstance.addEventListener('focus', () => {
                 setActiveContext('editor');
             });
             cont.appendChild(taInstance);
-            editorTabs[id] = {path, cm: null, textarea: taInstance, original: text, wrapOverride: null, cursorListener: null, syntaxOverride: null, readOnly: readOnlyBinary, confirmBinarySave: readOnlyBinary, rawBytes};
+            tabState.textarea = taInstance;
         }
     } else {
         const bp = document.createElement('div');
@@ -1775,7 +1833,7 @@ function openEditorTab(path, text, opts = false){
             dlMainBtn.className = 'editor-btn-secondary';
             dlMainBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download (${fmtSize(byteLen)})</span>`;
             dlMainBtn.onclick = () => {
-                const savedName = triggerBytesDownload(rawBytes, basename(path));
+                const savedName = triggerBytesDownload(tabState.rawBytes || rawBytes, basename(tabState.path));
                 showToast(`Downloaded ${savedName}`);
             };
             bpActions.appendChild(dlMainBtn);
@@ -1786,19 +1844,21 @@ function openEditorTab(path, text, opts = false){
         openAnywayBtn.innerHTML = `${svgIcon('langText', { size: 14 })}<span>Open as Text Anyway</span>`;
         openAnywayBtn.title = 'Force open this file in read-only text editor';
         openAnywayBtn.onclick = async () => {
-            if(byteLen > 2 * 1024 * 1024){
-                const ok = await uiConfirm(`This file is large (${fmtSize(byteLen)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
+            const bytesNow = tabState.rawBytes || rawBytes;
+            const lenNow = bytesNow ? bytesNow.byteLength : byteLen;
+            if(lenNow > 2 * 1024 * 1024){
+                const ok = await uiConfirm(`This file is large (${fmtSize(lenNow)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
                 if(!ok) return;
             }
-            const decoded = rawBytes ? new TextDecoder().decode(rawBytes) : (text || '');
-            if(!await closeEditorTab(id)) return;
-            openEditorTab(path, decoded, { forceText: true, readOnlyBinary: true, rawBytes });
+            const decoded = bytesNow ? new TextDecoder().decode(bytesNow) : (text || '');
+            const targetPathNow = tabState.path;
+            if(!await closeEditorTab(tabState.id)) return;
+            openEditorTab(targetPathNow, decoded, { forceText: true, readOnlyBinary: true, rawBytes: bytesNow });
         };
         bpActions.appendChild(openAnywayBtn);
         bp.appendChild(bpActions);
 
         cont.appendChild(bp);
-        editorTabs[id] = {path, cm: null, textarea: null, original: null, rawBytes, sizeBytes: byteLen};
     }
     const wrap = document.getElementById('editor-container-wrap') || document.getElementById('terminal-wrapper');
     wrap.appendChild(cont);
@@ -1807,7 +1867,7 @@ function openEditorTab(path, text, opts = false){
     const c = document.createElement('div');
     c.id = 'tab-' + CSS.escape(id);
     c.className = 'tab-btn-container editor-tab';
-    c.onclick = () => activateEditorTab(id);
+    c.onclick = () => activateEditorTab(tabState.id);
     enableTabDrag(c);
     const icon = document.createElement('span'); icon.className = 'tab-icon'; icon.innerHTML = fileIcon(path);
     const content = document.createElement('div'); content.className = 'tab-btn-content';
@@ -1816,7 +1876,7 @@ function openEditorTab(path, text, opts = false){
 
     const dirtyDot = document.createElement('span'); dirtyDot.className = 'tab-dirty-dot'; dirtyDot.innerText = '●'; dirtyDot.title = 'Unsaved changes';
     const close = document.createElement('button'); close.className = 'tab-close-btn'; close.innerText = '×';
-    close.onclick = e => { e.stopPropagation(); closeEditorTab(id); };
+    close.onclick = e => { e.stopPropagation(); closeEditorTab(tabState.id); };
 
     c.appendChild(icon); c.appendChild(content); c.appendChild(dirtyDot); c.appendChild(close);
     const parentEditorTabs = document.getElementById('editor-tabs');
@@ -1847,6 +1907,9 @@ function openImageTab(path, blobUrl, sizeBytes, rawBytes){
         return;
     }
 
+    const tabState = { id, path, type: 'image', blobUrl, sizeBytes, rawBytes, cm: null, textarea: null, original: null, naturalWidth: 0, naturalHeight: 0 };
+    editorTabs[id] = tabState;
+
     const cont = document.createElement('div');
     cont.id = 'content-' + CSS.escape(id);
     cont.dataset.type = 'image';
@@ -1870,13 +1933,15 @@ function openImageTab(path, blobUrl, sizeBytes, rawBytes){
         textBtn.innerHTML = `${svgIcon(isSvg ? 'palette' : 'langText', { size: 14 })}<span>${isSvg ? 'Edit as Code' : 'Open as Text'}</span>`;
         textBtn.title = isSvg ? 'Edit SVG code in editor' : 'Open file in text editor';
         textBtn.onclick = async () => {
-            if(rawBytes && rawBytes.byteLength > 2 * 1024 * 1024){
-                const ok = await uiConfirm(`This file is large (${fmtSize(rawBytes.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
+            const bytesNow = tabState.rawBytes || rawBytes;
+            if(bytesNow && bytesNow.byteLength > 2 * 1024 * 1024){
+                const ok = await uiConfirm(`This file is large (${fmtSize(bytesNow.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
                 if(!ok) return;
             }
-            const txt = new TextDecoder().decode(rawBytes);
-            if(!await closeEditorTab(id)) return;
-            openEditorTab(path, txt, { forceText: true, readOnlyBinary: !isSvg, rawBytes });
+            const txt = new TextDecoder().decode(bytesNow);
+            const targetPathNow = tabState.path;
+            if(!await closeEditorTab(tabState.id)) return;
+            openEditorTab(targetPathNow, txt, { forceText: true, readOnlyBinary: getFileExt(targetPathNow) !== 'svg', rawBytes: bytesNow });
         };
         actions.appendChild(textBtn);
     }
@@ -1887,8 +1952,8 @@ function openImageTab(path, blobUrl, sizeBytes, rawBytes){
     dlBtn.title = 'Download file';
     dlBtn.onclick = () => {
         const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = basename(path);
+        a.href = tabState.blobUrl || blobUrl;
+        a.download = basename(tabState.path);
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -1905,23 +1970,21 @@ function openImageTab(path, blobUrl, sizeBytes, rawBytes){
     img.alt = basename(path);
     img.src = blobUrl;
     img.onload = () => {
-        const dimEl = document.getElementById('img-dim-' + CSS.escape(id));
+        const dimEl = document.getElementById('img-dim-' + CSS.escape(tabState.id));
         if(dimEl && img.naturalWidth) {
             dimEl.innerText = `${img.naturalWidth} × ${img.naturalHeight} px`;
         }
-        if(editorTabs[id]){
-            editorTabs[id].naturalWidth = img.naturalWidth;
-            editorTabs[id].naturalHeight = img.naturalHeight;
-            if(activeEditorTab === id && activeContext === 'media'){
-                updateMediaStatus(editorTabs[id]);
-            }
+        tabState.naturalWidth = img.naturalWidth;
+        tabState.naturalHeight = img.naturalHeight;
+        if(activeEditorTab === tabState.id && activeContext === 'media'){
+            updateMediaStatus(tabState);
         }
     };
     img.onerror = () => {
         img.style.display = 'none';
-        const dimEl = document.getElementById('img-dim-' + CSS.escape(id));
+        const dimEl = document.getElementById('img-dim-' + CSS.escape(tabState.id));
         if(dimEl) dimEl.innerText = 'Image load failed';
-        if(rawBytes && !viewport.querySelector('.img-error-fallback')){
+        if(tabState.rawBytes && !viewport.querySelector('.img-error-fallback')){
             const fb = document.createElement('div');
             fb.className = 'img-error-fallback';
             fb.style.display = 'flex';
@@ -1935,19 +1998,21 @@ function openImageTab(path, blobUrl, sizeBytes, rawBytes){
             fbBtn.className = 'editor-btn-secondary';
             fbBtn.innerHTML = `${svgIcon('langText', { size: 14 })}<span>Open as Text Anyway</span>`;
             fbBtn.onclick = async () => {
-                if(rawBytes && rawBytes.byteLength > 2 * 1024 * 1024){
-                    const ok = await uiConfirm(`This file is large (${fmtSize(rawBytes.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
+                const bytesNow = tabState.rawBytes;
+                if(bytesNow && bytesNow.byteLength > 2 * 1024 * 1024){
+                    const ok = await uiConfirm(`This file is large (${fmtSize(bytesNow.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
                     if(!ok) return;
                 }
-                const txt = new TextDecoder().decode(rawBytes);
-                if(!await closeEditorTab(id)) return;
-                openEditorTab(path, txt, { forceText: true, readOnlyBinary: true, rawBytes });
+                const txt = new TextDecoder().decode(bytesNow);
+                const targetPathNow = tabState.path;
+                if(!await closeEditorTab(tabState.id)) return;
+                openEditorTab(targetPathNow, txt, { forceText: true, readOnlyBinary: true, rawBytes: bytesNow });
             };
             fb.appendChild(fbBtn);
             viewport.appendChild(fb);
         }
-        if(editorTabs[id] && activeEditorTab === id && activeContext === 'media'){
-            updateMediaStatus(editorTabs[id]);
+        if(activeEditorTab === tabState.id && activeContext === 'media'){
+            updateMediaStatus(tabState);
         }
     };
     viewport.appendChild(img);
@@ -1959,7 +2024,7 @@ function openImageTab(path, blobUrl, sizeBytes, rawBytes){
     const c = document.createElement('div');
     c.id = 'tab-' + CSS.escape(id);
     c.className = 'tab-btn-container editor-tab';
-    c.onclick = () => activateEditorTab(id);
+    c.onclick = () => activateEditorTab(tabState.id);
     enableTabDrag(c);
     const icon = document.createElement('span'); icon.className = 'tab-icon'; icon.innerHTML = fileIcon(path);
     const content = document.createElement('div'); content.className = 'tab-btn-content';
@@ -1967,20 +2032,19 @@ function openImageTab(path, blobUrl, sizeBytes, rawBytes){
     content.appendChild(title);
 
     const close = document.createElement('button'); close.className = 'tab-close-btn'; close.innerText = '×';
-    close.onclick = e => { e.stopPropagation(); closeEditorTab(id); };
+    close.onclick = e => { e.stopPropagation(); closeEditorTab(tabState.id); };
 
     c.appendChild(icon); c.appendChild(content); c.appendChild(close);
     const parentEditorTabs = document.getElementById('editor-tabs');
     if(parentEditorTabs) parentEditorTabs.appendChild(c);
 
-    editorTabs[id] = { path, type: 'image', blobUrl, sizeBytes, rawBytes, cm: null, textarea: null, original: null, naturalWidth: 0, naturalHeight: 0 };
     activateEditorTab(id);
 }
 
-async function closeEditorTab(id){
+async function closeEditorTab(id, force = false){
     const et = editorTabs[id];
     if(et){
-        if(isEditorDirty(et) && !await uiConfirm('File has unsaved changes. Close anyway?', {title: 'Unsaved Changes', okText: 'Close', danger: true})){
+        if(!force && isEditorDirty(et) && !await uiConfirm('File has unsaved changes. Close anyway?', {title: 'Unsaved Changes', okText: 'Close', danger: true})){
             return false;
         }
         if(et.type === 'image' && et.blobUrl){
@@ -2029,7 +2093,7 @@ async function saveEditor(id,path){
     currentTransferId=newTransferId();
     const val=getEditorValue(et);
     pendingFileBytes=new TextEncoder().encode(val);
-    pendingSaveSnapshot={path,text:val,transferId:currentTransferId};
+    pendingSaveSnapshot={path,text:val,bytes:pendingFileBytes.byteLength,transferId:currentTransferId};
     pendingEditorPath=path;
     setEditorStatus(path,'Saving...');
     sendJson({type:'control',action:'prepare_save',path,transfer_id:currentTransferId});
@@ -2131,17 +2195,97 @@ function closeAllDrawers(){
 }
 function requestDir(p){currentFilePath=p;sendJson({type:'control',action:'req_dir',path:p});}
 
+function retargetEditorTabPath(oldPath, newPath){
+    const normOld = normalizeDisplayPath(oldPath);
+    const normNew = normalizeDisplayPath(newPath);
+    if(!normOld || !normNew || normOld === normNew) return;
+    for(const oldId of Object.keys(editorTabs)){
+        const et = editorTabs[oldId];
+        if(!et) continue;
+        const curPath = normalizeDisplayPath(et.path);
+        if(curPath !== normOld && !curPath.startsWith(normOld + '/')) continue;
+        const updatedPath = curPath === normOld ? normNew : (normNew + curPath.slice(normOld.length));
+        const newId = 'file:' + updatedPath;
+        if(newId === oldId) continue;
+
+        delete editorTabs[oldId];
+        et.id = newId;
+        et.path = updatedPath;
+        editorTabs[newId] = et;
+
+        const tabEl = document.getElementById('tab-' + CSS.escape(oldId));
+        if(tabEl){
+            tabEl.id = 'tab-' + CSS.escape(newId);
+            const titleEl = tabEl.querySelector('.tab-title-text');
+            if(titleEl) titleEl.innerText = basename(updatedPath);
+            const iconEl = tabEl.querySelector('.tab-icon');
+            if(iconEl) iconEl.innerHTML = fileIcon(updatedPath);
+        }
+        const cont = document.getElementById('content-' + CSS.escape(oldId));
+        if(cont){
+            cont.id = 'content-' + CSS.escape(newId);
+            const pathEl = cont.querySelector('.editor-path');
+            if(pathEl) pathEl.innerText = updatedPath;
+            const langEl = cont.querySelector('.editor-lang');
+            if(langEl && (et.cm || et.textarea)) langEl.innerText = getLang(updatedPath);
+            if(et.cm && !et.syntaxOverride) et.cm.setOption('mode', getCodeMirrorMode(updatedPath));
+            const statusEl = document.getElementById('estatus-' + CSS.escape(oldId));
+            if(statusEl) statusEl.id = 'estatus-' + CSS.escape(newId);
+            const imgEl = document.getElementById('img-el-' + CSS.escape(oldId));
+            if(imgEl){
+                imgEl.id = 'img-el-' + CSS.escape(newId);
+                imgEl.alt = basename(updatedPath);
+            }
+            const dimEl = document.getElementById('img-dim-' + CSS.escape(oldId));
+            if(dimEl) dimEl.id = 'img-dim-' + CSS.escape(newId);
+        }
+        if(activeEditorTab === oldId) activeEditorTab = newId;
+        if(pendingEditorPath && normalizeDisplayPath(pendingEditorPath) === curPath) pendingEditorPath = updatedPath;
+        if(pendingSaveSnapshot && normalizeDisplayPath(pendingSaveSnapshot.path) === curPath) pendingSaveSnapshot.path = updatedPath;
+        checkDirty(newId);
+    }
+}
+
+function closeDeletedEditorTabs(deletedPath){
+    const normDeleted = normalizeDisplayPath(deletedPath);
+    if(!normDeleted) return;
+    for(const id of Object.keys(editorTabs)){
+        const et = editorTabs[id];
+        if(!et) continue;
+        const curPath = normalizeDisplayPath(et.path);
+        if(curPath === normDeleted || curPath.startsWith(normDeleted + '/')){
+            closeEditorTab(id, true);
+        }
+    }
+}
+
+function updateExplorerItemSize(filePath, byteLen){
+    if(typeof byteLen !== 'number' || byteLen < 0) return;
+    const norm = normalizeDisplayPath(filePath);
+    const items = document.querySelectorAll('#fe-list .fe-item');
+    items.forEach(item => {
+        if(item.dataset && item.dataset.path === norm){
+            const sizeEl = item.querySelector('.fe-size');
+            if(sizeEl) sizeEl.innerText = fmtSize(byteLen);
+        }
+    });
+}
+
 function renderFileList(path,files){
-    renderBreadcrumb(path);
+    const normPath = normalizeDisplayPath(path);
+    currentFilePath = normPath;
+    renderBreadcrumb(normPath);
     hideInlineInput();
     const filterInput=document.getElementById('fe-filter');
     if(filterInput)filterInput.value='';
     const list=document.getElementById('fe-list');list.innerHTML='';
-    const parentPath = path.endsWith('/') ? (path + '..') : (path + '/..');
-    list.appendChild(mkItem(svgIcon('folder', { size: 18 }),'..','',parentPath,true,()=>requestDir(parentPath),{actions:false}));
+    if(!isFilesystemRoot(normPath)){
+        const parentPath = normalizeDisplayPath(normPath.endsWith('/') ? (normPath + '..') : (normPath + '/..'));
+        list.appendChild(mkItem(svgIcon('folder', { size: 18 }),'..','',parentPath,true,()=>requestDir(parentPath),{actions:false}));
+    }
     if(!files||!files.length){list.appendChild(Object.assign(document.createElement('div'),{className:'fe-empty',innerText:'Empty directory'}));return;}
     files.forEach(f=>{
-        const fp=(path.endsWith('/')?path:path+'/')+f.name;
+        const fp=(normPath.endsWith('/')?normPath:normPath+'/')+f.name;
         if(f.is_dir){list.appendChild(mkItem(svgIcon('folder', { size: 18 }),f.name,'',fp,true,()=>requestDir(fp)));}
         else{list.appendChild(mkItem(fileIcon(f.name, { size: 18 }),f.name,fmtSize(f.size),fp,false,()=>{
             _log.info('Open file',{path:fp,isImage:isImageFile(fp),isText:isTextFile(fp)});
@@ -2196,6 +2340,7 @@ function openFileForEdit(path){
 function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
     const showActions=!(opts&&opts.actions===false);
     const item=document.createElement('div');item.className='fe-item'+(isDir?' is-dir':'');
+    item.dataset.path=normalizeDisplayPath(fullPath);
     const iconEl=document.createElement('span');iconEl.className='fe-icon';iconEl.innerHTML=icon;
     const nameEl=document.createElement('span');nameEl.className='fe-name';nameEl.innerText=name;
     const sizeEl=document.createElement('span');sizeEl.className='fe-size';sizeEl.innerText=size;
@@ -2220,12 +2365,17 @@ function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
     item.onclick=onclick;return item;
 }
 
+function updateBreadcrumbOverflow(bc){
+    if(!bc)return;
+    bc.classList.toggle('has-left-overflow', (bc.scrollLeft || 0) > 2);
+}
+
 // ===== BREADCRUMB (interactive & editable) =====
 function renderBreadcrumb(path){
     const bc=document.getElementById('fe-breadcrumb');if(!bc)return;
     bc.innerHTML='';
     bc.dataset.editing='false';
-    const norm=path.replace(/\\/g,'/');
+    const norm=normalizeDisplayPath(path);
     const isWindowsDrive=/^[a-zA-Z]:/.test(norm);
     const segs=norm.split('/').filter(Boolean);
     
@@ -2233,7 +2383,7 @@ function renderBreadcrumb(path){
     if(norm.startsWith('/')){
         accum='/';
         const rootSeg=document.createElement('span');
-        rootSeg.className='bc-seg';
+        rootSeg.className='bc-seg'+(segs.length===0?' is-current':'');
         rootSeg.innerText='/';
         rootSeg.title='Jump to /';
         rootSeg.onclick=e=>{e.stopPropagation();requestDir('/');};
@@ -2257,14 +2407,25 @@ function renderBreadcrumb(path){
         }
         const targetPath=accum;
         const segEl=document.createElement('span');
-        segEl.className='bc-seg';
+        const isLast=idx===segs.length-1;
+        segEl.className='bc-seg'+(isLast?' is-current':'');
         segEl.innerText=seg;
         segEl.title='Jump to '+targetPath;
         segEl.onclick=e=>{e.stopPropagation();requestDir(targetPath);};
         bc.appendChild(segEl);
     });
 
+    bc.onscroll=()=>updateBreadcrumbOverflow(bc);
+    bc.scrollLeft=bc.scrollWidth;
+    updateBreadcrumbOverflow(bc);
+    requestAnimationFrame(()=>{
+        if(bc.dataset.editing==='true')return;
+        bc.scrollLeft=bc.scrollWidth;
+        updateBreadcrumbOverflow(bc);
+    });
+
     bc.onclick=e=>{if(e.target===bc)editBreadcrumb();};
+    bc.ondblclick=()=>{editBreadcrumb();};
 }
 function editBreadcrumb(){
     const bc=document.getElementById('fe-breadcrumb');if(!bc)return;
@@ -2506,35 +2667,63 @@ function closeConfirm(result){
 }
 
 // ===== PRESENCE + CHAT =====
-function updatePresence(tabs, botViewers){
+function appendPresenceUserItem(list, name, tid, isBot){
+    const tabLabel = String(tid) === '255' ? 'Lobby' : 'Tab ' + tid;
+    const iconHtml = isBot ? '<span class="user-bot-badge" title="AI Agent">🤖</span>' : '<span class="dot"></span>';
+    const item = document.createElement('div');
+    item.className = 'user-item' + (isBot ? ' is-bot' : '');
+    item.innerHTML = `${iconHtml}<span class="user-name">${esc(name)}</span><span class="user-tab-badge">${esc(tabLabel)}</span>`;
+    list.appendChild(item);
+}
+
+function updatePresence(tabs, botViewers, viewers){
     document.querySelectorAll('.tab-subtext').forEach(el=>el.innerText='');
     Object.keys(tabs||{}).forEach(tid=>{const s=document.getElementById('tab-subtext-'+tid);if(s&&tabs[tid]&&tabs[tid].length)s.innerText=tabs[tid].join(', ');});
     const list=document.getElementById('users-list');list.innerHTML='';
-    const peers = new Set();
+    let peerCount = 0;
     const selfName = (myUsername || '').trim();
     const bots = new Set(botViewers || []);
-    Object.keys(tabs||{}).forEach(tid=>(tabs[tid]||[]).forEach(name=>{
-        const trimmed = (name || '').trim();
-        const tabLabel = tid === '255' ? 'Lobby' : 'Tab ' + tid;
-        const isBot = bots.has(trimmed);
-        const iconHtml = isBot ? '<span class="user-bot-badge" title="AI Agent">🤖</span>' : '<span class="dot"></span>';
-        const i=document.createElement('div');
-        i.className='user-item' + (isBot ? ' is-bot' : '');
-        i.innerHTML=`${iconHtml}<span class="user-name">${esc(trimmed)}</span><span class="user-tab-badge">${esc(tabLabel)}</span>`;
-        list.appendChild(i);
-        if(trimmed && selfName && trimmed !== selfName) peers.add(trimmed);
-    }));
+    if(Array.isArray(viewers)){
+        const peerIds = new Set();
+        viewers.forEach(v=>{
+            const vid = (v&&v.id ? String(v.id) : '').trim();
+            const trimmed = (v&&v.name ? String(v.name) : vid).trim();
+            const tid = v && v.tab_id !== undefined ? v.tab_id : '255';
+            const isBot = Boolean((v && v.is_bot) || bots.has(trimmed));
+            appendPresenceUserItem(list, trimmed, tid, isBot);
+            if(vid){
+                if(vid !== myViewerId) peerIds.add(vid);
+            } else if(trimmed) {
+                peerCount++;
+            }
+        });
+        peerCount += peerIds.size;
+    } else {
+        let skippedSelf = false;
+        Object.keys(tabs||{}).forEach(tid=>(tabs[tid]||[]).forEach(name=>{
+            const trimmed = (name || '').trim();
+            const isBot = bots.has(trimmed);
+            appendPresenceUserItem(list, trimmed, tid, isBot);
+            if(trimmed){
+                if(!skippedSelf && selfName && trimmed === selfName){
+                    skippedSelf = true;
+                } else {
+                    peerCount++;
+                }
+            }
+        }));
+    }
     const collabBadge = document.getElementById('collab-badge-top');
     if(collabBadge){
-        if(peers.size > 0){
-            collabBadge.innerText = peers.size > 99 ? '99+' : peers.size;
+        if(peerCount > 0){
+            collabBadge.innerText = peerCount > 99 ? '99+' : peerCount;
             collabBadge.style.display = 'inline-flex';
-            collabBadge.title = `${peers.size} active collaborator(s)`;
+            collabBadge.title = `${peerCount} active collaborator(s)`;
         } else {
             collabBadge.style.display = 'none';
         }
     }
-    activePeerCount = peers.size;
+    activePeerCount = peerCount;
     updateOverflowBadge();
 }
 function handleChatKey(e){if(e.key==='Enter')sendChatMessage();}

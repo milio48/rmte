@@ -106,6 +106,33 @@ func TestApplyPresenceTransition(t *testing.T) {
 	}
 }
 
+func TestBuildPresenceMessageDuplicateNames(t *testing.T) {
+	pMap := make(map[string]ViewersPresence)
+	applyPresenceTransitionWithBot(pMap, "set_focus", "v-1", "Alice", 0, false)
+	applyPresenceTransitionWithBot(pMap, "set_focus", "v-2", "Alice", 0, false)
+	applyPresenceTransitionWithBot(pMap, "unfocus", "v-bot", "Claude", lobbyTabID, true)
+
+	msg := buildPresenceMessage(pMap)
+	viewers, ok := msg["viewers"].([]PresenceViewer)
+	if !ok {
+		t.Fatalf("expected []PresenceViewer in presence message, got %T", msg["viewers"])
+	}
+	if len(viewers) != 3 {
+		t.Fatalf("expected 3 distinct viewer entries even with duplicate names, got %d (%+v)", len(viewers), viewers)
+	}
+	seenIDs := make(map[string]bool)
+	for _, v := range viewers {
+		seenIDs[v.ID] = true
+	}
+	if !seenIDs["v-1"] || !seenIDs["v-2"] || !seenIDs["v-bot"] {
+		t.Fatalf("missing expected viewer IDs in %+v", viewers)
+	}
+	tabs, _ := msg["tabs"].(map[string][]string)
+	if len(tabs["0"]) != 2 {
+		t.Fatalf("expected backward-compatible tabs[0] with 2 entries, got %+v", tabs["0"])
+	}
+}
+
 func TestIsSubPath(t *testing.T) {
 	base := filepath.Join(os.TempDir(), "rmte-test-base")
 
