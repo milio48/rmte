@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os/exec"
@@ -82,7 +81,8 @@ func executeAICommandWindows(tab *TabSession, command string, timeoutSec int) (s
 	})
 	defer timer.Stop()
 
-	var rawBuf bytes.Buffer
+	var capBuf boundedCapture
+	capBuf.limit = aiExecMaxCaptureBytes
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -92,7 +92,7 @@ func executeAICommandWindows(tab *TabSession, command string, timeoutSec int) (s
 			n, err := pr.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
-				rawBuf.Write(chunk)
+				capBuf.Write(chunk)
 				_, _ = tab.WriteCloser.Write(chunk)
 			}
 			if err != nil {
@@ -109,10 +109,7 @@ func executeAICommandWindows(tab *TabSession, command string, timeoutSec int) (s
 	wasTimedOut := timedOut
 	timeoutMu.Unlock()
 
-	cleanOutput := stripANSI(rawBuf.Bytes())
-	if len(cleanOutput) > 1024*1024 {
-		cleanOutput = cleanOutput[:1024*1024] + "\n[Output truncated by RMTE buffer limit]"
-	}
+	cleanOutput := capBuf.FormatOutput(stripANSI(capBuf.buf.Bytes()))
 
 	if wasTimedOut {
 		footer := fmt.Sprintf("\r\n\x1b[31m[Command timed out after %ds (exit 124)]\x1b[0m\r\n", timeoutSec)

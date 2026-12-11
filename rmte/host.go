@@ -1541,39 +1541,54 @@ func createTab(id byte, ws *SafeConn) {
 }
 
 const (
-	tabStreamCoalesceWindow   = 16 * time.Millisecond
-	tabStreamCoalesceMaxBytes = 32 * 1024
+	tabStreamCoalesceWindow     = 16 * time.Millisecond
+	tabStreamCoalesceMaxBytes   = 32 * 1024
+	tabStreamCoalesceMaxPending = 512 * 1024
 )
 
 // byteCoalescer batches rapid consecutive byte chunks into fewer encrypted
-// WebSocket frames (up to maxBytes or window duration) while flushing
-// remaining bytes synchronously on Close.
+// WebSocket frames (up to maxBytes or window duration) while bounding pending
+// memory via maxPending backpressure and flushing synchronously on Close.
 type byteCoalescer struct {
-	window   time.Duration
-	maxBytes int
-	emit     func([]byte)
+	window     time.Duration
+	maxBytes   int
+	maxPending int
+	emit       func([]byte)
 
-	mu     sync.Mutex
-	buf    []byte
-	closed bool
-	wake   chan struct{}
-	done   chan struct{}
+	mu        sync.Mutex
+	spaceCond *sync.Cond
+	buf       []byte
+	closed    bool
+	wake      chan struct{}
+	done      chan struct{}
 }
 
 func newByteCoalescer(window time.Duration, maxBytes int, emit func([]byte)) *byteCoalescer {
+	return newByteCoalescerWithMaxPending(window, maxBytes, tabStreamCoalesceMaxPending, emit)
+}
+
+func newByteCoalescerWithMaxPending(window time.Duration, maxBytes, maxPending int, emit func([]byte)) *byteCoalescer {
 	if window <= 0 {
 		window = tabStreamCoalesceWindow
 	}
 	if maxBytes <= 0 {
 		maxBytes = tabStreamCoalesceMaxBytes
 	}
-	c := &byteCoalescer{
-		window:   window,
-		maxBytes: maxBytes,
-		emit:     emit,
-		wake:     make(chan struct{}, 1),
-		done:     make(chan struct{}),
+	if maxPending <= 0 {
+		maxPending = tabStreamCoalesceMaxPending
 	}
+	if maxPending < maxBytes*2 {
+		maxPending = maxBytes * 2
+	}
+	c := &byteCoalescer{
+		window:     window,
+		maxBytes:   maxBytes,
+		maxPending: maxPending,
+		emit:       emit,
+		wake:       make(chan struct{}, 1),
+		done:       make(chan struct{}),
+	}
+	c.spaceCond = sync.NewCond(&c.mu)
 	go c.run()
 	return c
 }
@@ -1583,6 +1598,9 @@ func (c *byteCoalescer) Push(p []byte) {
 		return
 	}
 	c.mu.Lock()
+	for !c.closed && len(c.buf) >= c.maxPending {
+		c.spaceCond.Wait()
+	}
 	if c.closed {
 		c.mu.Unlock()
 		return
@@ -1599,6 +1617,7 @@ func (c *byteCoalescer) Close() {
 	c.mu.Lock()
 	already := c.closed
 	c.closed = true
+	c.spaceCond.Broadcast()
 	c.mu.Unlock()
 	if !already {
 		select {
@@ -1630,6 +1649,7 @@ func (c *byteCoalescer) run() {
 		chunk := c.buf
 		c.buf = nil
 		closed := c.closed
+		c.spaceCond.Broadcast()
 		c.mu.Unlock()
 		for len(chunk) > 0 {
 			n := len(chunk)

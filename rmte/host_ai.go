@@ -14,6 +14,37 @@ import (
 	"time"
 )
 
+const aiExecMaxCaptureBytes = 1024 * 1024
+
+// boundedCapture stores up to limit bytes in memory while tracking whether
+// subsequent output overflowed the cap.
+type boundedCapture struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (bc *boundedCapture) Write(p []byte) {
+	if bc.buf.Len() < bc.limit {
+		avail := bc.limit - bc.buf.Len()
+		if len(p) <= avail {
+			bc.buf.Write(p)
+			return
+		}
+		bc.buf.Write(p[:avail])
+	}
+	if len(p) > 0 {
+		bc.truncated = true
+	}
+}
+
+func (bc *boundedCapture) FormatOutput(clean string) string {
+	if bc.truncated {
+		return clean + "\n[Output truncated by RMTE buffer limit]"
+	}
+	return clean
+}
+
 // ephemeralExecSlots caps concurrent tab:"new" executions so one bot
 // cannot exhaust tab ids or host resources; the persistent [AI] tab is
 // already serialised by aiExecMutex.
@@ -210,10 +241,33 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 	timeoutTimer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
 	defer timeoutTimer.Stop()
 
-	var rawBuf bytes.Buffer
+	var capBuf boundedCapture
+	capBuf.limit = aiExecMaxCaptureBytes
+	var searchTail []byte
 	started := false
 	exitCode := 0
 	finished := false
+
+	appendTail := func(tail, chunk []byte, keep int) []byte {
+		tail = append(tail, chunk...)
+		if len(tail) > keep {
+			tail = append([]byte(nil), tail[len(tail)-keep:]...)
+		}
+		return tail
+	}
+
+	parseExitCode := func(after []byte) {
+		ecStr := ""
+		for i, ch := range after {
+			if ch == '_' || ch == '\r' || ch == '\n' {
+				ecStr = string(after[:i])
+				break
+			}
+		}
+		if ecStr != "" {
+			_, _ = fmt.Sscanf(ecStr, "%d", &exitCode)
+		}
+	}
 
 	for !finished {
 		select {
@@ -222,45 +276,54 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 				finished = true
 				break
 			}
-			rawBuf.Write(chunk)
-			b := rawBuf.Bytes()
 
 			if !started {
-				if idx := bytes.Index(b, startMarker); idx >= 0 {
+				searchTail = appendTail(searchTail, chunk, 64*1024)
+				if idx := bytes.Index(searchTail, startMarker); idx >= 0 {
 					started = true
-					// Truncate before startMarker + length
-					afterStart := b[idx+len(startMarker):]
-					// Strip leading newline if present
+					afterStart := searchTail[idx+len(startMarker):]
 					if len(afterStart) > 0 && afterStart[0] == '\r' {
 						afterStart = afterStart[1:]
 					}
 					if len(afterStart) > 0 && afterStart[0] == '\n' {
 						afterStart = afterStart[1:]
 					}
-					rawBuf.Reset()
-					rawBuf.Write(afterStart)
-					b = rawBuf.Bytes()
+					searchTail = nil
+					capBuf.Write(afterStart)
+				} else {
+					continue
 				}
+			} else {
+				capBuf.Write(chunk)
 			}
 
-			if started {
+			if !capBuf.truncated {
+				b := capBuf.buf.Bytes()
 				if endIdx := bytes.Index(b, endPrefix); endIdx >= 0 {
-					// Output is everything before endIdx
-					outputBytes := b[:endIdx]
-					// Extract exit code string
-					afterEnd := b[endIdx+len(endPrefix):]
-					ecStr := ""
-					for i, ch := range afterEnd {
-						if ch == '_' || ch == '\r' || ch == '\n' {
-							ecStr = string(afterEnd[:i])
-							break
-						}
+					parseExitCode(b[endIdx+len(endPrefix):])
+					kept := append([]byte(nil), b[:endIdx]...)
+					capBuf.buf.Reset()
+					capBuf.buf.Write(kept)
+					finished = true
+				} else if capBuf.buf.Len() > 0 {
+					tailKeep := len(endPrefix) + 64
+					if tailKeep < 256 {
+						tailKeep = 256
 					}
-					if ecStr != "" {
-						_, _ = fmt.Sscanf(ecStr, "%d", &exitCode)
+					if len(b) > tailKeep {
+						searchTail = append([]byte(nil), b[len(b)-tailKeep:]...)
+					} else {
+						searchTail = append([]byte(nil), b...)
 					}
-					rawBuf.Reset()
-					rawBuf.Write(outputBytes)
+				}
+			} else {
+				tailKeep := len(endPrefix) + 64
+				if tailKeep < 256 {
+					tailKeep = 256
+				}
+				searchTail = appendTail(searchTail, chunk, tailKeep)
+				if endIdx := bytes.Index(searchTail, endPrefix); endIdx >= 0 {
+					parseExitCode(searchTail[endIdx+len(endPrefix):])
 					finished = true
 				}
 			}
@@ -289,13 +352,20 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 						shellRecovered = true
 						break
 					}
-					rawBuf.Write(chunk)
-					b := rawBuf.Bytes()
-					if endIdx := bytes.Index(b, endPrefix); endIdx >= 0 {
-						// The shell successfully recovered and completed wrapper!
-						rawBuf.Reset()
-						rawBuf.Write(b[:endIdx])
-						shellRecovered = true
+					capBuf.Write(chunk)
+					if !capBuf.truncated {
+						b := capBuf.buf.Bytes()
+						if endIdx := bytes.Index(b, endPrefix); endIdx >= 0 {
+							kept := append([]byte(nil), b[:endIdx]...)
+							capBuf.buf.Reset()
+							capBuf.buf.Write(kept)
+							shellRecovered = true
+						}
+					} else {
+						searchTail = appendTail(searchTail, chunk, len(endPrefix)+64)
+						if bytes.Contains(searchTail, endPrefix) {
+							shellRecovered = true
+						}
 					}
 				case <-tab.AIProcessDone:
 					shellRecovered = true
@@ -324,18 +394,12 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 			}
 			graceTimer.Stop()
 
-			cleanOutput := cleanAIPromptOutput(stripANSI(rawBuf.Bytes()))
-			if len(cleanOutput) > 1024*1024 {
-				cleanOutput = cleanOutput[:1024*1024] + "\n[Output truncated by RMTE buffer limit]"
-			}
+			cleanOutput := capBuf.FormatOutput(cleanAIPromptOutput(stripANSI(capBuf.buf.Bytes())))
 			return cleanOutput + fmt.Sprintf("\n[RMTE Error: Command timed out after %ds (exit 124). For background jobs/servers, set background: true or use 'nohup ... &']", timeoutSec), 124, nil
 		}
 	}
 
-	cleanOutput := cleanAIPromptOutput(stripANSI(rawBuf.Bytes()))
-	if len(cleanOutput) > 1024*1024 {
-		cleanOutput = cleanOutput[:1024*1024] + "\n[Output truncated by RMTE buffer limit]"
-	}
+	cleanOutput := capBuf.FormatOutput(cleanAIPromptOutput(stripANSI(capBuf.buf.Bytes())))
 	return cleanOutput, exitCode, nil
 }
 
@@ -418,17 +482,25 @@ func writeBackgroundCommand(tab *TabSession, command string) {
 	_, _ = tab.WriteCloser.Write(backgroundCommandPayload(runtime.GOOS, tab.IsPipe, command))
 }
 
+func sendAIExecResult(conn *SafeConn, targetConn, requestID string, resp map[string]interface{}) {
+	resp["type"] = "control"
+	resp["action"] = "ai_exec_result"
+	resp["target_conn"] = targetConn
+	if requestID != "" {
+		resp["request_id"] = requestID
+	}
+	conn.WriteJSON(resp)
+}
+
 func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 	targetConn, _ := ctrl["target_conn"].(string)
+	requestID, _ := ctrl["request_id"].(string)
 	opts := getHostOptions()
 	if !opts.AllowExec {
 		log.Printf("[Security] Rejected ai_exec request from %s: host execution is disabled (start with --allow-exec)", targetConn)
-		conn.WriteJSON(map[string]interface{}{
-			"type":        "control",
-			"action":      "ai_exec_result",
-			"target_conn": targetConn,
-			"error":       "Remote command execution is disabled on this host. Start host with --allow-exec to enable.",
-			"exit_code":   1,
+		sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+			"error":     "Remote command execution is disabled on this host. Start host with --allow-exec to enable.",
+			"exit_code": 1,
 		})
 		return
 	}
@@ -450,12 +522,9 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 		}
 	}
 	if command == "" {
-		conn.WriteJSON(map[string]interface{}{
-			"type":        "control",
-			"action":      "ai_exec_result",
-			"target_conn": targetConn,
-			"error":       "command parameter is required",
-			"exit_code":   1,
+		sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+			"error":     "command parameter is required",
+			"exit_code": 1,
 		})
 		return
 	}
@@ -471,12 +540,9 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 	if background {
 		newID, ok := allocTabID()
 		if !ok {
-			conn.WriteJSON(map[string]interface{}{
-				"type":        "control",
-				"action":      "ai_exec_result",
-				"target_conn": targetConn,
-				"error":       "No free terminal tab id; close a tab first",
-				"exit_code":   1,
+			sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+				"error":     "No free terminal tab id; close a tab first",
+				"exit_code": 1,
 			})
 			return
 		}
@@ -493,12 +559,9 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 		tabsMu.RUnlock()
 		writeBackgroundCommand(bgTab, command)
 
-		conn.WriteJSON(map[string]interface{}{
-			"type":        "control",
-			"action":      "ai_exec_result",
-			"target_conn": targetConn,
-			"stdout":      fmt.Sprintf("[RMTE] Started background process in Tab %d (%s):\n%s", newID, title, command),
-			"exit_code":   0,
+		sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+			"stdout":    fmt.Sprintf("[RMTE] Started background process in Tab %d (%s):\n%s", newID, title, command),
+			"exit_code": 0,
 		})
 		return
 	}
@@ -509,23 +572,17 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 		case ephemeralExecSlots <- struct{}{}:
 			defer func() { <-ephemeralExecSlots }()
 		default:
-			conn.WriteJSON(map[string]interface{}{
-				"type":        "control",
-				"action":      "ai_exec_result",
-				"target_conn": targetConn,
-				"error":       "Too many concurrent ephemeral exec tabs; retry shortly",
-				"exit_code":   1,
+			sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+				"error":     "Too many concurrent ephemeral exec tabs; retry shortly",
+				"exit_code": 1,
 			})
 			return
 		}
 		newID, ok := allocTabID()
 		if !ok {
-			conn.WriteJSON(map[string]interface{}{
-				"type":        "control",
-				"action":      "ai_exec_result",
-				"target_conn": targetConn,
-				"error":       "No free terminal tab id; close a tab first",
-				"exit_code":   1,
+			sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+				"error":     "No free terminal tab id; close a tab first",
+				"exit_code": 1,
 			})
 			return
 		}
@@ -538,12 +595,9 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 		ephemeralTab := tabs[newID]
 		tabsMu.RUnlock()
 		if ephemeralTab == nil {
-			conn.WriteJSON(map[string]interface{}{
-				"type":        "control",
-				"action":      "ai_exec_result",
-				"target_conn": targetConn,
-				"error":       "Failed to initialize ephemeral execution tab",
-				"exit_code":   1,
+			sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+				"error":     "Failed to initialize ephemeral execution tab",
+				"exit_code": 1,
 			})
 			return
 		}
@@ -556,7 +610,7 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 		}()
 
 		initPOSIXAIShell(ephemeralTab)
-		runOnAITabAndReply(ephemeralTab, command, timeoutSec, targetConn, conn)
+		runOnAITabAndReply(ephemeralTab, command, timeoutSec, targetConn, requestID, conn)
 		return
 	}
 
@@ -566,21 +620,18 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 
 	tabID, tab, err := ensureAITab(conn)
 	if err != nil {
-		conn.WriteJSON(map[string]interface{}{
-			"type":        "control",
-			"action":      "ai_exec_result",
-			"target_conn": targetConn,
-			"error":       fmt.Sprintf("Failed to initialize [AI] tab: %v", err),
-			"exit_code":   1,
+		sendAIExecResult(conn, targetConn, requestID, map[string]interface{}{
+			"error":     fmt.Sprintf("Failed to initialize [AI] tab: %v", err),
+			"exit_code": 1,
 		})
 		return
 	}
 	_ = tabID
 
-	runOnAITabAndReply(tab, command, timeoutSec, targetConn, conn)
+	runOnAITabAndReply(tab, command, timeoutSec, targetConn, requestID, conn)
 }
 
-func runOnAITabAndReply(tab *TabSession, command string, timeoutSec int, targetConn string, conn *SafeConn) {
+func runOnAITabAndReply(tab *TabSession, command string, timeoutSec int, targetConn, requestID string, conn *SafeConn) {
 	var stdout string
 	var exitCode int
 	var err error
@@ -590,16 +641,13 @@ func runOnAITabAndReply(tab *TabSession, command string, timeoutSec int, targetC
 		stdout, exitCode, err = executeAICommand(tab, command, timeoutSec)
 	}
 	resp := map[string]interface{}{
-		"type":        "control",
-		"action":      "ai_exec_result",
-		"target_conn": targetConn,
-		"stdout":      stdout,
-		"exit_code":   exitCode,
+		"stdout":    stdout,
+		"exit_code": exitCode,
 	}
 	if err != nil {
 		resp["error"] = err.Error()
 	}
-	conn.WriteJSON(resp)
+	sendAIExecResult(conn, targetConn, requestID, resp)
 }
 
 func handleAIExecReset(targetConn string, conn *SafeConn) {

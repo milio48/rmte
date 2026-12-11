@@ -31,6 +31,7 @@ func handleWSProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rawConn.SetReadLimit(relayPreAuthReadLimit)
+	_ = rawConn.SetReadDeadline(time.Now().Add(relayPreAuthTimeout))
 	if err := rawConn.ReadJSON(&auth); err != nil || auth.Type != "auth" || auth.Role != "host_proxy" {
 		rawConn.Close()
 		return
@@ -49,6 +50,7 @@ func handleWSProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_ = rawConn.SetReadDeadline(time.Time{})
 	rawConn.SetReadLimit(relayFrameReadLimit())
 	rawConn.WriteJSON(map[string]string{
 		"type":    "auth_success",

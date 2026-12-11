@@ -159,7 +159,7 @@ Get the latest pre-built releases for your operating system directly from the Gi
 👉 **[RMTE GitHub Releases](https://github.com/milio48/rmte/releases)**
 
 ### Build from Source
-Got Go installed (v1.21+)? Let's build the binary:
+Got Go installed (v1.25+ per [`rmte/go.mod`](rmte/go.mod))? Let's build the binary:
 ```bash
 git clone https://github.com/milio48/rmte.git
 cd rmte/rmte

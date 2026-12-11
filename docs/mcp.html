@@ -744,7 +744,7 @@
 ./rmte share --allow-exec
 
 # Or run detached in the background with custom session credentials:
-./rmte share --id="my-server" --pass="supersecret123" --allow-exec -q</code></pre>
+./rmte share --id="myserver" --pass="supersecret123" --allow-exec -q</code></pre>
       </div>
 
       <h3 style="font-size:1rem; font-weight:700; color:var(--text); margin-top:24px;">
@@ -780,7 +780,7 @@
       "args": ["mcp"],
       "env": {
         "RMTE_SERVER": "wss://my.rmte.biz.id/ws-rmte",
-        "RMTE_ID": "my-server",
+        "RMTE_ID": "myserver",
         "RMTE_PASS": "supersecret123"
       }
     }
@@ -800,10 +800,10 @@
         <div class="snippet-container">
           <div class="snippet-header">
             <span>CLAUDE CODE CLI</span>
-            <button class="copy-btn" onclick="copySnippet('RMTE_PASS=&quot;supersecret123&quot; claude mcp add rmte -- rmte mcp --id=&quot;my-server&quot;', this)">Copy Command</button>
+            <button class="copy-btn" onclick="copySnippet('RMTE_PASS=&quot;supersecret123&quot; claude mcp add rmte -- rmte mcp --id=&quot;myserver&quot;', this)">Copy Command</button>
           </div>
           <pre><code># Add RMTE with credential in env:
-RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="my-server"</code></pre>
+RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="myserver"</code></pre>
         </div>
       </div>
 
@@ -827,7 +827,7 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="my-server"</cod
       "args": [
         "mcp",
         "--server-relay=wss://my.rmte.biz.id/ws-rmte",
-        "--id=my-server",
+        "--id=myserver",
         "--pass=supersecret123"
       ]
     }
@@ -853,7 +853,7 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="my-server"</cod
   "mcpServers": {
     "rmte": {
       "command": "rmte",
-      "args": ["mcp", "--id=my-server", "--pass=supersecret123"]
+      "args": ["mcp", "--id=myserver", "--pass=supersecret123"]
     }
   }
 }</code></pre>
@@ -1049,10 +1049,10 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="my-server"</cod
       <div class="snippet-container">
         <div class="snippet-header">
           <span>SYNCHRONOUS CLI EXECUTION</span>
-          <button class="copy-btn" onclick="copySnippet('./rmte exec --id=&quot;my-server&quot; --pass=&quot;supersecret123&quot; -- &quot;go test -v ./...&quot;', this)">Copy</button>
+          <button class="copy-btn" onclick="copySnippet('./rmte exec --id=&quot;myserver&quot; --pass=&quot;supersecret123&quot; -- &quot;go test -v ./...&quot;', this)">Copy</button>
         </div>
         <pre><code># Run tests remotely and propagate exit code:
-./rmte exec --id="my-server" --pass="supersecret123" -- "go test -v ./..."
+./rmte exec --id="myserver" --pass="supersecret123" -- "go test -v ./..."
 echo "Remote test status: $?"</code></pre>
       </div>
 
@@ -1066,10 +1066,10 @@ echo "Remote test status: $?"</code></pre>
       <div class="snippet-container">
         <div class="snippet-header">
           <span>BACKGROUND TAB EXECUTION</span>
-          <button class="copy-btn" onclick="copySnippet('./rmte exec --id=&quot;my-server&quot; --pass=&quot;supersecret123&quot; --bg --tab-name=&quot;ViteDev&quot; -- &quot;npm run dev&quot;', this)">Copy</button>
+          <button class="copy-btn" onclick="copySnippet('./rmte exec --id=&quot;myserver&quot; --pass=&quot;supersecret123&quot; --bg --tab-name=&quot;ViteDev&quot; -- &quot;npm run dev&quot;', this)">Copy</button>
         </div>
         <pre><code># Spawns a dedicated "ViteDev" terminal tab on the host that runs continuously:
-./rmte exec --id="my-server" --pass="supersecret123" --bg --tab-name="ViteDev" -- "npm run dev"</code></pre>
+./rmte exec --id="myserver" --pass="supersecret123" --bg --tab-name="ViteDev" -- "npm run dev"</code></pre>
       </div>
     </section>
 
@@ -1088,7 +1088,7 @@ echo "Remote test status: $?"</code></pre>
       <div class="builder-grid">
         <div>
           <label class="field-label">Target Session ID (--id)</label>
-          <input type="text" class="field-input" id="cfg-id" value="my-workspace" oninput="updateGen()">
+          <input type="text" class="field-input" id="cfg-id" maxlength="10" value="myworksp" oninput="updateGen()">
         </div>
         <div>
           <label class="field-label">Session Password (--pass)</label>
@@ -1178,7 +1178,8 @@ echo "Remote test status: $?"</code></pre>
     }
 
     function updateGen() {
-      const sId = document.getElementById('cfg-id').value || 'my-workspace';
+      const rawId = document.getElementById('cfg-id').value.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10);
+      const sId = rawId || 'myworksp';
       const sPass = document.getElementById('cfg-pass').value || 'secretKey123';
       const sRelay = document.getElementById('cfg-relay').value || 'wss://my.rmte.biz.id/ws-rmte';
 

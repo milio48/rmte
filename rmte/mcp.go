@@ -355,6 +355,34 @@ func mcpRequireStringArg(args map[string]interface{}, key string, reqID interfac
 	return val, nil
 }
 
+func mcpRequirePresentStringArg(args map[string]interface{}, key string, reqID interface{}) (string, *mcpResponse) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return "", &mcpResponse{
+			JSONRPC: "2.0",
+			ID:      reqID,
+			Result:  mcpToolText(fmt.Sprintf("Error: %s parameter is required", key), true),
+		}
+	}
+	val, ok := raw.(string)
+	if !ok {
+		return "", &mcpResponse{
+			JSONRPC: "2.0",
+			ID:      reqID,
+			Result:  mcpToolText(fmt.Sprintf("Error: %s parameter must be a string", key), true),
+		}
+	}
+	return val, nil
+}
+
+func mcpToolErr(reqID interface{}, msg string) *mcpResponse {
+	return &mcpResponse{
+		JSONRPC: "2.0",
+		ID:      reqID,
+		Result:  mcpToolText("Error: "+msg, true),
+	}
+}
+
 func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpResponse {
 	switch req.Method {
 	case "initialize":
@@ -414,6 +442,45 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 
 		switch callParams.Name {
 		case "rmte_exec":
+			command, errResp := mcpRequireStringArg(callParams.Arguments, "command", req.ID)
+			if errResp != nil {
+				return errResp
+			}
+			timeoutSec := 60
+			if rawTO, exists := callParams.Arguments["timeout_seconds"]; exists && rawTO != nil {
+				to, ok := rawTO.(float64)
+				if !ok || to <= 0 || to != float64(int(to)) {
+					return mcpToolErr(req.ID, "timeout_seconds must be a positive integer")
+				}
+				timeoutSec = int(to)
+			}
+			var background bool
+			if rawBg, exists := callParams.Arguments["background"]; exists && rawBg != nil {
+				bg, ok := rawBg.(bool)
+				if !ok {
+					return mcpToolErr(req.ID, "background must be a boolean")
+				}
+				background = bg
+			}
+			var tabName string
+			if rawTN, exists := callParams.Arguments["tab_name"]; exists && rawTN != nil {
+				tn, ok := rawTN.(string)
+				if !ok {
+					return mcpToolErr(req.ID, "tab_name must be a string")
+				}
+				tabName = tn
+			}
+			var tabMode string
+			if rawTM, exists := callParams.Arguments["tab"]; exists && rawTM != nil {
+				tm, ok := rawTM.(string)
+				if !ok {
+					return mcpToolErr(req.ID, "tab must be a string")
+				}
+				if tm != "" && !strings.EqualFold(strings.TrimSpace(tm), "new") {
+					return mcpToolErr(req.ID, "tab must be 'new' when specified")
+				}
+				tabMode = strings.TrimSpace(tm)
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -421,14 +488,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock exec result for test", false),
 				}
 			}
-			command, _ := callParams.Arguments["command"].(string)
-			timeoutSec := 60
-			if to, ok := callParams.Arguments["timeout_seconds"].(float64); ok && to > 0 {
-				timeoutSec = int(to)
-			}
-			background, _ := callParams.Arguments["background"].(bool)
-			tabName, _ := callParams.Arguments["tab_name"].(string)
-			tabMode, _ := callParams.Arguments["tab"].(string)
 
 			stdout, exitCode, err := bot.ExecCommandInTab(command, timeoutSec, background, tabName, tabMode)
 			if err != nil {
@@ -482,6 +541,10 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			if errResp != nil {
 				return errResp
 			}
+			content, errResp := mcpRequirePresentStringArg(callParams.Arguments, "content", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -489,7 +552,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock write result for test", false),
 				}
 			}
-			content, _ := callParams.Arguments["content"].(string)
 			err := bot.WriteFile(path, []byte(content))
 			if err != nil {
 				return &mcpResponse{
@@ -565,16 +627,22 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_list_files":
+			path := "."
+			if rawPath, exists := callParams.Arguments["path"]; exists && rawPath != nil {
+				p, ok := rawPath.(string)
+				if !ok {
+					return mcpToolErr(req.ID, "path must be a string")
+				}
+				if p != "" {
+					path = p
+				}
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
 					ID:      req.ID,
 					Result:  mcpToolText("Mock list result for test", false),
 				}
-			}
-			path, _ := callParams.Arguments["path"].(string)
-			if path == "" {
-				path = "."
 			}
 			entries, err := bot.ListFiles(path)
 			if err != nil {

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1865,5 +1866,197 @@ func TestNextConnIDUnique(t *testing.T) {
 			t.Fatalf("duplicate conn id %q at iteration %d", id, i)
 		}
 		seen[id] = struct{}{}
+	}
+}
+
+func TestPreAuthWSDeadlineClosesIdleClient(t *testing.T) {
+	origTimeout := relayPreAuthTimeout
+	origCfg := serverCfg
+	relayPreAuthTimeout = 150 * time.Millisecond
+	serverCfg = &ServeConfig{Mode: modeHybrid, WebPath: "/", WSPath: "/ws-rmte"}
+	t.Cleanup(func() {
+		relayPreAuthTimeout = origTimeout
+		serverCfg = origCfg
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws-rmte-proxy" {
+			handleWSProxy(w, r)
+			return
+		}
+		handleWS(w, r)
+	}))
+	defer srv.Close()
+
+	for _, path := range []string{"/ws-rmte", "/ws-rmte-proxy"} {
+		c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+path, nil)
+		if err != nil {
+			t.Fatalf("dial %s failed: %v", path, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, rerr := c.ReadMessage()
+		_ = c.Close()
+		if rerr == nil {
+			t.Fatalf("expected idle unauthenticated connection on %s to be closed after pre-auth deadline", path)
+		}
+	}
+}
+
+func TestHostResumeWithPreviewUpdatesSessionSecret(t *testing.T) {
+	origCfg := serverCfg
+	origGrace := hostReconnectGracePeriod
+	serverCfg = &ServeConfig{Mode: modeHybrid, WebPath: "/", WSPath: "/ws-rmte"}
+	hostReconnectGracePeriod = 5 * time.Second
+	t.Cleanup(func() {
+		serverCfg = origCfg
+		hostReconnectGracePeriod = origGrace
+	})
+
+	sessionMu.Lock()
+	sessions = make(map[string]*Session)
+	sessionMu.Unlock()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws-rmte-proxy" {
+			handleWSProxy(w, r)
+			return
+		}
+		handleWS(w, r)
+	}))
+	defer srv.Close()
+
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+	token := generateAuthToken("resume-preview-pass")
+
+	// 1. Connect host with preview=false, then disconnect into grace period.
+	h1, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws-rmte", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h1.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "resprev",
+		"auth_token":       token,
+		"host_instance_id": "inst-a",
+		"preview":          false,
+	})
+	var r1 map[string]interface{}
+	if err := h1.ReadJSON(&r1); err != nil || r1["type"] != "auth_success" {
+		t.Fatalf("h1 auth failed: %v %+v", err, r1)
+	}
+	_ = h1.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	// 2. Resume host with preview=true -> relay must store ProxySecret on Session so /ws-rmte-proxy accepts it.
+	h2, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws-rmte", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Close()
+	_ = h2.WriteJSON(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       "resprev",
+		"auth_token":       token,
+		"host_instance_id": "inst-a",
+		"preview":          true,
+	})
+	var r2 map[string]interface{}
+	if err := h2.ReadJSON(&r2); err != nil || r2["type"] != "auth_success" {
+		t.Fatalf("h2 auth failed: %v %+v", err, r2)
+	}
+	secret, _ := r2["proxy_secret"].(string)
+	if secret == "" {
+		t.Fatalf("expected non-empty proxy_secret on resume with preview=true, got %+v", r2)
+	}
+
+	pConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws-rmte-proxy", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pConn.Close()
+	_ = pConn.WriteJSON(map[string]interface{}{
+		"type":         "auth",
+		"role":         "host_proxy",
+		"session_id":   "resprev",
+		"proxy_secret": secret,
+	})
+	var pResp map[string]interface{}
+	if err := pConn.ReadJSON(&pResp); err != nil || pResp["type"] != "auth_success" {
+		t.Fatalf("expected /ws-rmte-proxy to accept updated session proxy_secret, got err=%v resp=%+v", err, pResp)
+	}
+}
+
+func TestViewerLimitConcurrentAtomic(t *testing.T) {
+	origCfg := serverCfg
+	serverCfg = &ServeConfig{Mode: modeHybrid, WebPath: "/", WSPath: "/ws-rmte", MaxViewers: 2}
+	t.Cleanup(func() { serverCfg = origCfg })
+
+	sessionMu.Lock()
+	sessions = make(map[string]*Session)
+	sessionMu.Unlock()
+
+	srv := httptest.NewServer(http.HandlerFunc(handleWS))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	hConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hConn.Close()
+	_ = hConn.WriteJSON(map[string]interface{}{
+		"type":       "auth",
+		"role":       "host",
+		"session_id": "vatom",
+		"auth_token": "tok",
+	})
+	var hResp map[string]interface{}
+	if err := hConn.ReadJSON(&hResp); err != nil || hResp["type"] != "auth_success" {
+		t.Fatalf("host auth failed: %v %+v", err, hResp)
+	}
+
+	const N = 12
+	var wg sync.WaitGroup
+	var accepted int32
+	var mu sync.Mutex
+	conns := make([]*websocket.Conn, 0, N)
+	start := make(chan struct{})
+
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			<-start
+			_ = c.WriteJSON(map[string]interface{}{
+				"type":       "auth",
+				"role":       "viewer",
+				"session_id": "vatom",
+				"viewer_id":  fmt.Sprintf("v-%d", idx),
+				"auth_token": "tok",
+			})
+			var r map[string]interface{}
+			if err := c.ReadJSON(&r); err == nil && r["type"] == "auth_success" {
+				mu.Lock()
+				accepted++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	if accepted != 2 {
+		t.Fatalf("expected exactly 2 viewers accepted under MaxViewers=2 race, got %d", accepted)
 	}
 }

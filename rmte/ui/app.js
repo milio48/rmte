@@ -2913,14 +2913,18 @@ function openEditorTab(path, text, opts = false){
             existing.original = getEditorValue(existing);
             existing.rawBytes = rawBytes;
             existing.sizeBytes = rawBytes.byteLength;
+            const becameBinary = !existing.isBinaryData && forceBinary;
             existing.isBinaryData = forceBinary;
+            if(!forceBinary || becameBinary) existing.unlockedBinaryEditing = false;
             existing.deletedOnHost = false;
             if(o.baseHash !== undefined) existing.baseHash = o.baseHash;
             checkDirty(id);
             if(o.view && existing.view !== o.view){
                 switchTabView(existing, o.view, { readOnlyBinary: readOnlyBinary ? true : undefined });
             } else {
-                if(existing.view === 'preview') renderPreviewPaneForTab(existing);
+                if(existing.view === 'text' || existing.view === 'code'){
+                    applyEditorReadOnlyState(existing, readOnlyBinary);
+                } else if(existing.view === 'preview') renderPreviewPaneForTab(existing);
                 else if(existing.view === 'binary') renderBinaryPaneForTab(existing);
                 renderTabBar(existing);
             }

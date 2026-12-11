@@ -9,7 +9,7 @@ RMTE connects a host machine to browsers, CLI TUI clients, headless automation (
 - Linux / macOS: `curl -sSf https://rmte.biz.id/install.sh | sh -s install` (or `| sh -s run` for ephemeral run)
 - Windows (PowerShell): `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) install`
 - Releases: https://github.com/milio48/rmte/releases
-- From source (Go 1.21+): `git clone https://github.com/milio48/rmte.git && cd rmte/rmte && go build -ldflags "-s -w" -o rmte`
+- From source (Go 1.25+): `git clone https://github.com/milio48/rmte.git && cd rmte/rmte && go build -ldflags "-s -w" -o rmte`
 
 ## Modes & Subcommands
 

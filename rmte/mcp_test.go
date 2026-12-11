@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -377,13 +379,17 @@ func TestMCPToolCallWithRealBot(t *testing.T) {
 			case "unfocus", ctlHelloAction:
 			case "ai_exec":
 				cmd, _ := msg["command"].(string)
-				_ = conn.WriteJSON(map[string]interface{}{
+				resp := map[string]interface{}{
 					"type":        "control",
 					"action":      "ai_exec_result",
 					"target_conn": "test-bot",
 					"stdout":      "real-exec: " + cmd,
 					"exit_code":   0,
-				})
+				}
+				if rid, _ := msg["request_id"].(string); rid != "" {
+					resp["request_id"] = rid
+				}
+				_ = conn.WriteJSON(resp)
 			case "ai_get_info":
 				_ = conn.WriteJSON(map[string]interface{}{
 					"type":        "control",
@@ -496,5 +502,170 @@ func TestMCPMissingRequiredStringArgs(t *testing.T) {
 		if !strings.Contains(tr.Content[0].Text, wantSub) {
 			t.Fatalf("%s(%v) expected %q in text, got %q", tc.name, tc.args, wantSub, tr.Content[0].Text)
 		}
+	}
+}
+
+func TestMCPWriteFileContentAndExecArgValidation(t *testing.T) {
+	tools := getMCPToolsList()
+	call := func(name string, args map[string]interface{}) mcpToolResult {
+		params, _ := json.Marshal(map[string]interface{}{"name": name, "arguments": args})
+		resp := handleMCPRequest(mcpRequest{
+			JSONRPC: "2.0",
+			ID:      300,
+			Method:  "tools/call",
+			Params:  params,
+		}, nil, tools)
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("%s(%v) unexpected RPC error: %+v", name, args, resp)
+		}
+		tr, ok := resp.Result.(mcpToolResult)
+		if !ok || len(tr.Content) == 0 {
+			t.Fatalf("%s(%v) unexpected tool result: %+v", name, args, resp.Result)
+		}
+		return tr
+	}
+
+	// Missing, nil, or non-string content must fail; explicit empty string "" succeeds.
+	for _, bad := range []map[string]interface{}{
+		{"path": "a.txt"},
+		{"path": "a.txt", "content": nil},
+		{"path": "a.txt", "content": 123},
+	} {
+		tr := call("rmte_write_file", bad)
+		if !tr.IsError {
+			t.Fatalf("expected error for rmte_write_file(%v), got %+v", bad, tr)
+		}
+	}
+	okEmpty := call("rmte_write_file", map[string]interface{}{"path": "a.txt", "content": ""})
+	if okEmpty.IsError {
+		t.Fatalf("explicit empty content should succeed, got %+v", okEmpty)
+	}
+
+	// Exec & list arg type/enum validation
+	for _, tc := range []struct {
+		name string
+		args map[string]interface{}
+	}{
+		{"rmte_exec", map[string]interface{}{"command": "   "}},
+		{"rmte_exec", map[string]interface{}{"command": "echo", "background": "true"}},
+		{"rmte_exec", map[string]interface{}{"command": "echo", "tab": "neww"}},
+		{"rmte_exec", map[string]interface{}{"command": "echo", "timeout_seconds": 0}},
+		{"rmte_exec", map[string]interface{}{"command": "echo", "timeout_seconds": 1.5}},
+		{"rmte_list_files", map[string]interface{}{"path": 42}},
+	} {
+		tr := call(tc.name, tc.args)
+		if !tr.IsError {
+			t.Fatalf("expected error for %s(%v), got %+v", tc.name, tc.args, tr)
+		}
+	}
+}
+
+func TestBotClientIgnoresStaleExecResultAndTransferFMError(t *testing.T) {
+	if err := setupCrypto("stale-test-pass"); err != nil {
+		t.Fatalf("setupCrypto failed: %v", err)
+	}
+
+	upgrader := websocket.Upgrader{}
+	var callNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer raw.Close()
+		var auth map[string]interface{}
+		if err := raw.ReadJSON(&auth); err != nil {
+			return
+		}
+		_ = raw.WriteJSON(map[string]interface{}{"type": "auth_success", "viewer_id": "v1"})
+
+		conn := &SafeConn{Conn: raw, ctl: newCtlChannel(aesGCM, "stale-sess", true)}
+		announceHostEpoch(conn)
+
+		for {
+			_, data, err := raw.ReadMessage()
+			if err != nil {
+				return
+			}
+			msg, ok := hostAcceptControl(conn, data)
+			if !ok {
+				continue
+			}
+			switch msg["action"] {
+			case "ai_exec":
+				reqID, _ := msg["request_id"].(string)
+				n := callNum.Add(1)
+				if n == 1 {
+					// Deliberately stay silent so call 1 times out, holding stale reqID.
+					go func(staleID string) {
+						time.Sleep(150 * time.Millisecond)
+						_ = conn.WriteJSON(map[string]interface{}{
+							"type":        "control",
+							"action":      "ai_exec_result",
+							"target_conn": "bot",
+							"request_id":  staleID,
+							"stdout":      "STALE-1",
+							"exit_code":   0,
+						})
+					}(reqID)
+				} else {
+					time.Sleep(220 * time.Millisecond)
+					_ = conn.WriteJSON(map[string]interface{}{
+						"type":        "control",
+						"action":      "ai_exec_result",
+						"target_conn": "bot",
+						"request_id":  reqID,
+						"stdout":      "FRESH-2",
+						"exit_code":   0,
+					})
+				}
+			case "req_dir":
+				reqID, _ := msg["request_id"].(string)
+				// Unrelated transfer fm_error must NOT poison pendingDir
+				_ = conn.WriteJSON(map[string]interface{}{
+					"type":        "control",
+					"action":      "fm_error",
+					"transfer_id": 999,
+					"message":     "unrelated file transfer failed",
+				})
+				_ = conn.WriteJSON(map[string]interface{}{
+					"type":       "control",
+					"action":     "dir_data",
+					"request_id": reqID,
+					"path":       ".",
+					"files": []interface{}{
+						map[string]interface{}{"name": "ok.txt", "is_dir": false, "size": 1},
+					},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	bot, err := newBotClient("ws"+strings.TrimPrefix(srv.URL, "http"), "stale-sess", "stale-test-pass", "bot", false)
+	if err != nil {
+		t.Fatalf("newBotClient failed: %v", err)
+	}
+	defer bot.Close()
+
+	// 1. Call 1 triggers local deadline in ~50ms? BotClient adds 15s waitDuration, so simulate timeout with goroutine?
+	// No: send a direct ai_exec with mismatched request_id right before Call 2? Better: use real BotClient timeout by lowering nothing — just verify wait!
+	// Wait: BotClient waitDuration = (timeoutSec+15)*Second -> 16s! Let's instead inject stale response directly or set timeout?
+	// Even cleaner: run Call 1 with negative timeout? No, timeoutSec=-15 makes waitDuration=0! Wait: -14 makes waitDuration=1s!
+	_, ec1, err1 := bot.ExecCommandInTab("first", -15, false, "", "")
+	if err1 == nil || ec1 != 124 {
+		t.Fatalf("expected local timeout on call 1, got ec=%d err=%v", ec1, err1)
+	}
+
+	// Call 2 waits ~220ms; stale response from call 1 arrives at 150ms and must be ignored.
+	out2, ec2, err2 := bot.ExecCommandInTab("second", 5, false, "", "")
+	if err2 != nil || ec2 != 0 || out2 != "FRESH-2" {
+		t.Fatalf("expected FRESH-2 from call 2 (ignoring stale STALE-1), got out=%q ec=%d err=%v", out2, ec2, err2)
+	}
+
+	// ListFiles must ignore unrelated transfer_id=999 fm_error and succeed cleanly.
+	entries, listErr := bot.ListFiles(".")
+	if listErr != nil || len(entries) != 1 || entries[0].Name != "ok.txt" {
+		t.Fatalf("ListFiles failed due to unrelated transfer fm_error: entries=%+v err=%v", entries, listErr)
 	}
 }

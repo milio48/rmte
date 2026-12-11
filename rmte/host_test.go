@@ -814,3 +814,53 @@ func TestByteCoalescerCloseFlushesRemainder(t *testing.T) {
 		t.Fatalf("expected flushed tail 'tail', got %q", string(got))
 	}
 }
+
+func TestByteCoalescerMaxPendingBackpressure(t *testing.T) {
+	unblockEmit := make(chan struct{})
+	firstEmitted := make(chan struct{}, 1)
+	var totalBytes int
+	var mu sync.Mutex
+
+	c := newByteCoalescerWithMaxPending(5*time.Millisecond, 16, 64, func(chunk []byte) {
+		select {
+		case firstEmitted <- struct{}{}:
+		default:
+		}
+		<-unblockEmit
+		mu.Lock()
+		totalBytes += len(chunk)
+		mu.Unlock()
+	})
+
+	// Push 16 bytes -> triggers emit and blocks inside emit on unblockEmit.
+	c.Push([]byte(strings.Repeat("x", 16)))
+	<-firstEmitted
+
+	// Fill remaining pending budget (64 bytes), then push one more chunk that must block.
+	c.Push([]byte(strings.Repeat("y", 64)))
+	pushDone := make(chan struct{})
+	go func() {
+		c.Push([]byte("overflow"))
+		close(pushDone)
+	}()
+
+	select {
+	case <-pushDone:
+		t.Fatalf("expected Push to block when pending buffer reached maxPending")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(unblockEmit)
+	select {
+	case <-pushDone:
+	case <-time.After(time.Second):
+		t.Fatalf("expected Push to unblock once emitter drained")
+	}
+	c.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if totalBytes != 16+64+len("overflow") {
+		t.Fatalf("expected all 88 bytes emitted, got %d", totalBytes)
+	}
+}

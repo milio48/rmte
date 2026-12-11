@@ -595,4 +595,21 @@ func TestBackgroundCommandPayload(t *testing.T) {
 	}
 }
 
+func TestBoundedCaptureTruncatesAtLimit(t *testing.T) {
+	var capBuf boundedCapture
+	capBuf.limit = 10
+	capBuf.Write([]byte("123456"))
+	if capBuf.truncated || capBuf.buf.String() != "123456" {
+		t.Fatalf("unexpected pre-limit capture: %+v", capBuf)
+	}
+	capBuf.Write([]byte("7890abcdef"))
+	if !capBuf.truncated || capBuf.buf.Len() != 10 || capBuf.buf.String() != "1234567890" {
+		t.Fatalf("expected bounded capture capped at 10 bytes, got len=%d truncated=%v body=%q", capBuf.buf.Len(), capBuf.truncated, capBuf.buf.String())
+	}
+	formatted := capBuf.FormatOutput(capBuf.buf.String())
+	if !strings.Contains(formatted, "[Output truncated by RMTE buffer limit]") {
+		t.Fatalf("expected truncation notice, got %q", formatted)
+	}
+}
+
 var _ = json.Marshal

@@ -60,14 +60,16 @@ type BotClient struct {
 	fmMu    sync.Mutex // serializes CreateDir/DeleteFile/RenameFile callers
 	resetMu sync.Mutex // serializes ResetAITab callers
 
-	respMu       sync.Mutex // guards pendingExec, pendingInfo, pendingDir, pendingFM, pendingReset, resyncSubs
-	pendingExec  chan map[string]interface{}
-	pendingInfo  chan map[string]interface{}
-	pendingDir   chan map[string]interface{}
-	pendingFM    chan map[string]interface{}
-	pendingReset chan map[string]interface{}
-	resyncSeq    uint64
-	resyncSubs   map[uint64]chan struct{}
+	respMu        sync.Mutex // guards pendingExec, pendingExecID, pendingInfo, pendingDir, pendingFM, pendingReset, resyncSubs
+	execSeq       atomic.Uint64
+	pendingExec   chan map[string]interface{}
+	pendingExecID string
+	pendingInfo   chan map[string]interface{}
+	pendingDir    chan map[string]interface{}
+	pendingFM     chan map[string]interface{}
+	pendingReset  chan map[string]interface{}
+	resyncSeq     uint64
+	resyncSubs    map[uint64]chan struct{}
 
 	xferMu      sync.Mutex
 	pendingXfer map[uint32]*pendingTransfer
@@ -218,10 +220,12 @@ func (b *BotClient) readLoop() {
 			action, _ := msg["action"].(string)
 			switch action {
 			case "ai_exec_result":
+				respReqID, _ := msg["request_id"].(string)
 				b.respMu.Lock()
 				ch := b.pendingExec
+				wantID := b.pendingExecID
 				b.respMu.Unlock()
-				if ch != nil {
+				if ch != nil && (wantID == "" || respReqID == "" || respReqID == wantID) {
 					select {
 					case ch <- msg:
 					default:
@@ -323,6 +327,7 @@ func (b *BotClient) readLoop() {
 						default:
 						}
 					}
+					continue
 				}
 				// Also notify pending directory listing or file-manager op if active
 				b.respMu.Lock()
@@ -418,8 +423,10 @@ func (b *BotClient) ExecCommandWithArgs(command string, args []string, timeoutSe
 	defer b.execMu.Unlock()
 
 	ch := make(chan map[string]interface{}, 1)
+	reqID := fmt.Sprintf("exec-%d", b.execSeq.Add(1))
 	b.respMu.Lock()
 	b.pendingExec = ch
+	b.pendingExecID = reqID
 	b.respMu.Unlock()
 
 	resyncID, resyncCh := b.subscribeResync()
@@ -427,12 +434,14 @@ func (b *BotClient) ExecCommandWithArgs(command string, args []string, timeoutSe
 		b.unsubscribeResync(resyncID)
 		b.respMu.Lock()
 		b.pendingExec = nil
+		b.pendingExecID = ""
 		b.respMu.Unlock()
 	}()
 
 	msg := map[string]interface{}{
 		"type":            "control",
 		"action":          "ai_exec",
+		"request_id":      reqID,
 		"command":         command,
 		"background":      background,
 		"timeout_seconds": timeoutSec,

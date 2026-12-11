@@ -2902,7 +2902,7 @@
           </div>
           <div class="df-card">
             <div class="df-card-text">
-              <span class="df-card-label">Build from Source (Go 1.21+)</span>
+              <span class="df-card-label">Build from Source (Go 1.25+)</span>
               <code>git clone https://github.com/milio48/rmte.git && cd rmte/rmte && go build -ldflags &quot;-s -w&quot; -o rmte</code>
             </div>
             <button class="df-copy-btn" onclick="copySnippet('git clone https://github.com/milio48/rmte.git && cd rmte/rmte && go build -ldflags \\&quot;-s -w\\&quot; -o rmte', this)">Copy</button>
@@ -3396,10 +3396,33 @@
       return state.installedOs === 'windows' ? '.\\rmte.exe' : './rmte';
     }
 
+    function quoteCliArg(val, isWindows) {
+      const s = String(val ?? '');
+      if (s === '') return '""';
+      if (isWindows) {
+        if (/^[A-Za-z0-9_@.,:/\\+-]+$/.test(s)) return `"${s}"`;
+        return "'" + s.replace(/'/g, "''") + "'";
+      }
+      if (/^[A-Za-z0-9_@.,:/+-]+$/.test(s)) return `"${s}"`;
+      return "'" + s.replace(/'/g, "'\\''") + "'";
+    }
+
+    function quoteCliFlag(flag, val, isWindows) {
+      const s = String(val ?? '');
+      if (!isWindows && /^[A-Za-z0-9_@.,:/+-]+$/.test(s)) {
+        return ` ${flag}="${s}"`;
+      }
+      if (isWindows && /^[A-Za-z0-9_@.,:/\\+-]+$/.test(s)) {
+        return ` ${flag}="${s}"`;
+      }
+      return ` ${flag}=${quoteCliArg(s, isWindows)}`;
+    }
+
     function buildCliCommand() {
       const isPublic = state.section === 'public';
       const act = state.cliAction;
       const bin = getCliPrefix();
+      const isWin = state.installedOs === 'windows';
 
       if (act === 'update') {
         let cmd = `${bin} update`;
@@ -3412,11 +3435,11 @@
       if (isPublic) {
         if (act === 'share') {
           let cmd = bin;
-          if (state.sessionId) cmd += ` --id="${state.sessionId}"`;
-          if (state.password) cmd += ` --pass="${state.password}"`;
-          if (state.dir) cmd += ` --dir="${state.dir}"`;
+          if (state.sessionId) cmd += quoteCliFlag('--id', state.sessionId, isWin);
+          if (state.password) cmd += quoteCliFlag('--pass', state.password, isWin);
+          if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
-          if (state.webPreview) cmd += ' --web-preview';
+          if (!state.webPreview) cmd += ' --web-preview=false';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.quiet) cmd += ' -q';
@@ -3424,29 +3447,29 @@
         } else if (act === 'join') {
           const sId = state.sessionId || 'a1b2c3d4';
           const sPass = state.password || 'secret123';
-          let cmd = `${bin} join --id="${sId}" --pass="${sPass}"`;
-          if (state.name) cmd += ` --name="${state.name}"`;
+          let cmd = `${bin} join${quoteCliFlag('--id', sId, isWin)}${quoteCliFlag('--pass', sPass, isWin)}`;
+          if (state.name) cmd += quoteCliFlag('--name', state.name, isWin);
           return cmd;
         } else if (act === 'exec') {
           const sId = state.sessionId || 'a1b2c3d4';
           const sPass = state.password || 'secret123';
-          let cmd = `${bin} exec --id="${sId}" --pass="${sPass}"`;
+          let cmd = `${bin} exec${quoteCliFlag('--id', sId, isWin)}${quoteCliFlag('--pass', sPass, isWin)}`;
           if (state.execTimeout && state.execTimeout !== '60') cmd += ` --timeout=${state.execTimeout}`;
           if (state.execBg) {
             cmd += ' --bg';
-            if (state.execTabName) cmd += ` --tab-name="${state.execTabName}"`;
+            if (state.execTabName) cmd += quoteCliFlag('--tab-name', state.execTabName, isWin);
           }
           const cmdStr = state.execCmd || 'uname -a';
-          cmd += ` -- "${cmdStr}"`;
+          cmd += ` -- ${quoteCliArg(cmdStr, isWin)}`;
           return cmd;
         } else if (act === 'mcp') {
           const sId = state.sessionId || 'a1b2c3d4';
           const sPass = state.password || 'secret123';
-          let cmd = `${bin} mcp --id="${sId}" --pass="${sPass}"`;
-          if (state.name) cmd += ` --name="${state.name}"`;
+          let cmd = `${bin} mcp${quoteCliFlag('--id', sId, isWin)}${quoteCliFlag('--pass', sPass, isWin)}`;
+          if (state.name) cmd += quoteCliFlag('--name', state.name, isWin);
           return cmd;
         } else if (act === 'stop') {
-          return `${bin} stop ${state.sessionId || '<session_id | pid>'}`;
+          return `${bin} stop ${state.sessionId ? quoteCliArg(state.sessionId, isWin) : '<session_id | pid>'}`;
         }
       } else {
         // Self-Hosted
@@ -3454,28 +3477,28 @@
           let cmd = `${bin} serve`;
           if (state.publicBind) cmd += ' --public';
           if (state.port && state.port !== '8048') cmd += ` --port=${state.port}`;
-          if (state.publicUrl) cmd += ` --public-url="${state.publicUrl}"`;
-          if (state.password) cmd += ` --pass="${state.password}"`;
-          if (state.sessionId) cmd += ` --id="${state.sessionId}"`;
-          if (state.dir) cmd += ` --dir="${state.dir}"`;
+          if (state.publicUrl) cmd += quoteCliFlag('--public-url', state.publicUrl, isWin);
+          if (state.password) cmd += quoteCliFlag('--pass', state.password, isWin);
+          if (state.sessionId) cmd += quoteCliFlag('--id', state.sessionId, isWin);
+          if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
           if (state.webPreview) cmd += ' --web-preview';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.adminPass) {
-            cmd += ` --admin-pass="${state.adminPass}"`;
-            if (state.adminPath && state.adminPath !== '/admin') cmd += ` --admin-path="${state.adminPath}"`;
+            cmd += quoteCliFlag('--admin-pass', state.adminPass, isWin);
+            if (state.adminPath && state.adminPath !== '/admin') cmd += quoteCliFlag('--admin-path', state.adminPath, isWin);
           }
           if (state.quiet) cmd += ' -q';
           return cmd;
         } else if (act === 'share-self') {
           const url = state.relayUrl || 'ws://relay.example.com:8048/ws-rmte';
-          let cmd = `${bin} share --server-relay="${url}"`;
-          if (state.sessionId) cmd += ` --id="${state.sessionId}"`;
-          if (state.password) cmd += ` --pass="${state.password}"`;
-          if (state.dir) cmd += ` --dir="${state.dir}"`;
+          let cmd = `${bin} share${quoteCliFlag('--server-relay', url, isWin)}`;
+          if (state.sessionId) cmd += quoteCliFlag('--id', state.sessionId, isWin);
+          if (state.password) cmd += quoteCliFlag('--pass', state.password, isWin);
+          if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
-          if (state.webPreview) cmd += ' --web-preview';
+          if (!state.webPreview) cmd += ' --web-preview=false';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.quiet) cmd += ' -q';
@@ -3483,27 +3506,27 @@
         } else if (act === 'relay-only') {
           let cmd = `${bin} serve --mode=relay --public`;
           if (state.port && state.port !== '8048') cmd += ` --port=${state.port}`;
-          if (state.publicUrl) cmd += ` --public-url="${state.publicUrl}"`;
+          if (state.publicUrl) cmd += quoteCliFlag('--public-url', state.publicUrl, isWin);
           if (state.adminPass) {
-            cmd += ` --admin-pass="${state.adminPass}"`;
-            if (state.adminPath && state.adminPath !== '/admin') cmd += ` --admin-path="${state.adminPath}"`;
+            cmd += quoteCliFlag('--admin-pass', state.adminPass, isWin);
+            if (state.adminPath && state.adminPath !== '/admin') cmd += quoteCliFlag('--admin-path', state.adminPath, isWin);
           }
           if (state.quiet) cmd += ' -q';
           return cmd;
         } else if (act === 'hybrid') {
           let cmd = `${bin} serve --mode=hybrid --public`;
           if (state.port && state.port !== '8048') cmd += ` --port=${state.port}`;
-          if (state.publicUrl) cmd += ` --public-url="${state.publicUrl}"`;
-          if (state.password) cmd += ` --pass="${state.password}"`;
-          if (state.sessionId) cmd += ` --id="${state.sessionId}"`;
-          if (state.dir) cmd += ` --dir="${state.dir}"`;
+          if (state.publicUrl) cmd += quoteCliFlag('--public-url', state.publicUrl, isWin);
+          if (state.password) cmd += quoteCliFlag('--pass', state.password, isWin);
+          if (state.sessionId) cmd += quoteCliFlag('--id', state.sessionId, isWin);
+          if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
           if (state.webPreview) cmd += ' --web-preview';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.adminPass) {
-            cmd += ` --admin-pass="${state.adminPass}"`;
-            if (state.adminPath && state.adminPath !== '/admin') cmd += ` --admin-path="${state.adminPath}"`;
+            cmd += quoteCliFlag('--admin-pass', state.adminPass, isWin);
+            if (state.adminPath && state.adminPath !== '/admin') cmd += quoteCliFlag('--admin-path', state.adminPath, isWin);
           }
           if (state.quiet) cmd += ' -q';
           return cmd;
@@ -3511,31 +3534,31 @@
           const url = state.relayUrl || 'ws://relay.example.com:8048/ws-rmte';
           const sId = state.sessionId || 'mysession';
           const sPass = state.password || 'secret123';
-          let cmd = `${bin} join --server-relay="${url}" --id="${sId}" --pass="${sPass}"`;
-          if (state.name) cmd += ` --name="${state.name}"`;
+          let cmd = `${bin} join${quoteCliFlag('--server-relay', url, isWin)}${quoteCliFlag('--id', sId, isWin)}${quoteCliFlag('--pass', sPass, isWin)}`;
+          if (state.name) cmd += quoteCliFlag('--name', state.name, isWin);
           return cmd;
         } else if (act === 'exec-self') {
           const url = state.relayUrl || 'ws://relay.example.com:8048/ws-rmte';
           const sId = state.sessionId || 'mysession';
           const sPass = state.password || 'secret123';
-          let cmd = `${bin} exec --server-relay="${url}" --id="${sId}" --pass="${sPass}"`;
+          let cmd = `${bin} exec${quoteCliFlag('--server-relay', url, isWin)}${quoteCliFlag('--id', sId, isWin)}${quoteCliFlag('--pass', sPass, isWin)}`;
           if (state.execTimeout && state.execTimeout !== '60') cmd += ` --timeout=${state.execTimeout}`;
           if (state.execBg) {
             cmd += ' --bg';
-            if (state.execTabName) cmd += ` --tab-name="${state.execTabName}"`;
+            if (state.execTabName) cmd += quoteCliFlag('--tab-name', state.execTabName, isWin);
           }
           const cmdStr = state.execCmd || 'uname -a';
-          cmd += ` -- "${cmdStr}"`;
+          cmd += ` -- ${quoteCliArg(cmdStr, isWin)}`;
           return cmd;
         } else if (act === 'mcp-self') {
           const url = state.relayUrl || 'ws://relay.example.com:8048/ws-rmte';
           const sId = state.sessionId || 'mysession';
           const sPass = state.password || 'secret123';
-          let cmd = `${bin} mcp --server-relay="${url}" --id="${sId}" --pass="${sPass}"`;
-          if (state.name) cmd += ` --name="${state.name}"`;
+          let cmd = `${bin} mcp${quoteCliFlag('--server-relay', url, isWin)}${quoteCliFlag('--id', sId, isWin)}${quoteCliFlag('--pass', sPass, isWin)}`;
+          if (state.name) cmd += quoteCliFlag('--name', state.name, isWin);
           return cmd;
         } else if (act === 'stop') {
-          return `${bin} stop ${state.sessionId || '<session_id | pid>'}`;
+          return `${bin} stop ${state.sessionId ? quoteCliArg(state.sessionId, isWin) : '<session_id | pid>'}`;
         }
       }
       return `${bin}`;

@@ -22,7 +22,7 @@ Repository: https://github.com/milio48/rmte
 - Ephemeral run: `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) run`
 - Install to PATH (`~/.local/bin`): `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) install`
 
-### Build From Source (Go 1.21+)
+### Build From Source (Go 1.25+ per `rmte/go.mod`)
 ```sh
 git clone https://github.com/milio48/rmte.git
 cd rmte/rmte
@@ -171,7 +171,7 @@ Claude Desktop (`claude_desktop_config.json`, recommended `env` block):
       "args": ["mcp"],
       "env": {
         "RMTE_SERVER": "wss://my.rmte.biz.id/ws-rmte",
-        "RMTE_ID": "my-server",
+        "RMTE_ID": "myserver",
         "RMTE_PASS": "supersecret123"
       }
     }
@@ -185,7 +185,7 @@ Cursor / Antigravity / generic CLI args config:
   "mcpServers": {
     "rmte": {
       "command": "rmte",
-      "args": ["mcp", "--id=my-server", "--pass=supersecret123"]
+      "args": ["mcp", "--id=myserver", "--pass=supersecret123"]
     }
   }
 }
@@ -203,7 +203,7 @@ Cursor / Antigravity / generic CLI args config:
    - `path` (string, required)
 3. `rmte_write_file`: Create or overwrite remote text file.
    - `path` (string, required)
-   - `content` (string, optional/string payload)
+   - `content` (string, required)
 4. `rmte_upload_file`: Upload local file to remote host via Tab 255 binary channel.
    - `local_path` (string, required)
    - `remote_path` (string, required)

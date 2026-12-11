@@ -6,7 +6,7 @@ This repository builds **RMTE**, a single-binary Go remote terminal relay, Web I
 
 - `rmte/` — Main Go module & application source (`package main`).
   - `main.go`, `server.go`, `host.go`, `host_ai.go`, `bot_client.go`, `mcp.go`, `crypto.go`, `safe_conn.go`, `preview.go`, `admin.go`, etc.
-  - `rmte/ui/` — Static frontend (`index.html`, `app.js`, `app.css`, `tokens.css`, `admin.html`, `crypto_shim.js`, `rmte.svg`), embedded at compile time via `//go:embed ui/*` in `rmte/server.go`. No npm/bundler build step.
+  - `rmte/ui/` — Static frontend (`index.html`, `app.js`, `app.css`, `tokens.css`, `admin.html`, `crypto_shim.js`, `rmte.svg`), embedded at compile time via `//go:embed ui/*` in `rmte/web.go`. No npm/bundler build step.
 - `docs/` — GitHub Pages site (`https://rmte.biz.id`): `index.html`, `mcp.html`, `install.sh`, `install.ps1`, `llms.txt`, `llms-full.txt`. (Avoid committing temporary binaries/PIDs in `docs/`.)
 - `README.md`, `CHANGELOG.md`, `SECURITY.md` — Top-level documentation.
 

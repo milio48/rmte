@@ -108,6 +108,8 @@ const (
 	relayWriteTimeout       = 15 * time.Second
 )
 
+var relayPreAuthTimeout = 15 * time.Second
+
 // relayMaxBufferMB is the largest host buffer this relay accepts, in MB.
 func relayMaxBufferMB() int {
 	if serverCfg != nil && serverCfg.MaxBuffer > 0 {
@@ -175,8 +177,9 @@ func runServer(cfg *ServeConfig) {
 	}
 
 	srv := &http.Server{
-		Addr:    addr,
-		Handler: mux,
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	// Capture termination signals (SIGINT, SIGTERM) for graceful shutdown & disk flush
@@ -211,12 +214,10 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	conn := &SafeConn{Conn: rawConn}
 	defer conn.Close()
 
-	// All relay writes are queued and drained with a deadline, so a peer that
-	// stops reading cannot block the relay while it holds session locks.
-	conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
-
-	// Handshake messages are small; the full frame limit applies after auth.
+	// Handshake messages are small and must arrive promptly; the write queue
+	// and full frame limit are only allocated after authentication succeeds.
 	conn.SetReadLimit(relayPreAuthReadLimit)
+	_ = conn.SetReadDeadline(time.Now().Add(relayPreAuthTimeout))
 
 	var role string
 	var sessionID string
@@ -292,6 +293,8 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 					if existingSess.Host != nil {
 						_ = existingSess.Host.Close()
 					}
+					// Start write queue before sharing conn in existingSess.Host.
+					conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
 					existingSess.Host = conn
 					existingSess.HostIP = clientIP
 					existingSess.HostInstanceID = auth.HostInstanceID
@@ -340,6 +343,12 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			} else {
 				proxySecret = generatePassword(32)
 			}
+			if isResume {
+				s.Mutex.Lock()
+				s.PreviewEnabled = true
+				s.ProxySecret = proxySecret
+				s.Mutex.Unlock()
+			}
 		}
 
 		if !isResume {
@@ -353,6 +362,8 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
+			// Start write queue before registering s in sessions.
+			conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
 			s = &Session{
 				ID:             sessionID,
 				Host:           conn,
@@ -503,25 +514,26 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// P7: Check viewer limit (M2: sum total active connections across all viewers; 0 = unlimited)
+		// P7: Atomically check viewer limit and register connection under s.Mutex.Lock()
+		// so concurrent viewers cannot bypass MaxViewers.
 		maxViewers := maxViewersPerSession
 		if serverCfg != nil {
 			maxViewers = serverCfg.MaxViewers
 		}
+		s.Mutex.Lock()
 		if maxViewers > 0 {
-			s.Mutex.RLock()
 			totalConns := 0
 			for _, conns := range s.Viewers {
 				totalConns += len(conns)
 			}
-			s.Mutex.RUnlock()
 			if totalConns >= maxViewers {
+				s.Mutex.Unlock()
 				conn.WriteJSON(map[string]string{"type": "error", "message": "session full"})
 				return
 			}
 		}
-
-		s.Mutex.Lock()
+		// Start write queue before exposing conn in s.Viewers.
+		conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
 		if s.Viewers[viewerID] == nil {
 			s.Viewers[viewerID] = make(map[string]*SafeConn)
 		}
