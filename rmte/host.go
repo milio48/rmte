@@ -659,14 +659,16 @@ func runHost(opts HostOptions) {
 					if title == "" {
 						title = fmt.Sprintf("Terminal %d", newID)
 					}
+					creatorID, _ := ctrl["creator_id"].(string)
+					if creatorID == "" {
+						creatorID, _ = ctrl["viewer_id"].(string)
+					}
+					if len(creatorID) > 64 {
+						creatorID = creatorID[:64]
+					}
 					createTabWithTitle(newID, conn, title, false)
 					logEvent(conn, "NEW_TAB", "system", fmt.Sprintf("Terminal Tab %d (%s) created", newID, title))
-					conn.WriteJSON(map[string]interface{}{
-						"type":   "control",
-						"action": "tab_created",
-						"tab_id": newID,
-						"title":  title,
-					})
+					conn.WriteJSON(buildTabCreatedMessage(newID, title, creatorID))
 				case "resize":
 					tabIDFloat, _ := ctrl["tab_id"].(float64)
 					tabID := byte(tabIDFloat)
@@ -1066,6 +1068,19 @@ func isInternalRmteFile(pathOrName string) bool {
 		}
 	}
 	return false
+}
+
+func buildTabCreatedMessage(tabID byte, title, creatorID string) map[string]interface{} {
+	msg := map[string]interface{}{
+		"type":   "control",
+		"action": "tab_created",
+		"tab_id": tabID,
+		"title":  title,
+	}
+	if creatorID != "" {
+		msg["creator_id"] = creatorID
+	}
+	return msg
 }
 
 func handleReqDir(reqPath, targetConn string, conn *SafeConn) {

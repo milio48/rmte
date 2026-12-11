@@ -15,13 +15,16 @@ let activePeerCount = 0;
 
 // Auto-reconnect state
 let isConnected = false, manualDisconnect = false, hasCompletedAuth = false, hostConnected = false, pendingReconnectBadge = false;
+let connectGen = 0, terminalDisconnectError = null;
 let reconnectAttempt = 0, reconnectTimer = null, reconnectCountdown = null;
 const RECONNECT_BASE = 2000, RECONNECT_MAX = 30000;
 let waitingForFileData = false, pendingFileBytes = null, pendingSaveSnapshot = null, pendingEditorPath = null;
 let pendingDownload = false, pendingDownloadName = null, pendingOpenView = null, pendingSizeConfirmed = false;
-let uploadQueue = [], uploadActive = false, fileOpBusy = false;
+let uploadQueue = [], uploadActive = false, activeUploadEntry = null, fileOpBusy = false;
+let pendingNewTabRequests = 0;
 let fileOpTimer = null, fileOpKind = null, fileOpLabel = '';
 const FILE_OP_TIMEOUT_MS = 30000;
+const MAX_FILE_OP_TIMEOUT_MS = 180000;
 const LARGE_TEXT_WARN_BYTES = 2 * 1024 * 1024;
 const LARGE_MEDIA_WARN_BYTES = 15 * 1024 * 1024;
 let pingTimer = null;
@@ -287,6 +290,7 @@ function formatInlineMarkdown(escaped){
     });
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
         if(!isSafePreviewUrl(url)) return label;
+        if(String(url).trim().startsWith('#')) return `<a href="${url}">${label}</a>`;
         return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     });
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
@@ -903,6 +907,7 @@ function resetFileOpState(){
     pendingSizeConfirmed = false;
     currentTransferId = 0;
     uploadActive = false;
+    activeUploadEntry = null;
     fileOpBusy = false;
     fileOpKind = null;
     fileOpLabel = '';
@@ -911,10 +916,15 @@ function isMatchingActiveTransfer(msgTransferId){
     const tid = Number(msgTransferId || 0) >>> 0;
     return currentTransferId !== 0 && tid !== 0 && tid === currentTransferId;
 }
-function armFileOpTimer(kind, label){
+function timeoutForPayloadBytes(byteLen){
+    const scaled = FILE_OP_TIMEOUT_MS + Math.ceil((Number(byteLen) || 0) / (64 * 1024)) * 1000;
+    return Math.min(MAX_FILE_OP_TIMEOUT_MS, Math.max(FILE_OP_TIMEOUT_MS, scaled));
+}
+function armFileOpTimer(kind, label, timeoutMs){
     clearFileOpTimer();
     fileOpKind = kind || 'file';
     fileOpLabel = label ? basename(label) : '';
+    const waitMs = Math.min(MAX_FILE_OP_TIMEOUT_MS, Math.max(FILE_OP_TIMEOUT_MS, Number(timeoutMs) || FILE_OP_TIMEOUT_MS));
     fileOpTimer = setTimeout(() => {
         const opName = fileOpTitle(fileOpKind);
         const opTarget = fileOpLabel ? ` (${fileOpLabel})` : '';
@@ -924,7 +934,7 @@ function armFileOpTimer(kind, label){
         if(wasSave && failedPath) setEditorStatus(failedPath, 'Save timed out');
         showToast(`${opName} timed out${opTarget}`);
         processUploadQueue();
-    }, FILE_OP_TIMEOUT_MS);
+    }, waitMs);
 }
 function tryAcquireFileOp(){if(fileOpBusy)return false;fileOpBusy=true;return true;}
 function beginFileOp(kind, label){
@@ -1106,9 +1116,11 @@ async function connect() {
     const password=document.getElementById('password').value, uname=document.getElementById('username').value.trim();
     hideError(); clearReconnectTimersOnly();
     if(!sessionId||!password){showError('Session ID and Password required');return;}
+    const myGen = ++connectGen;
     const btn=document.getElementById('connect-btn'); btn.innerText='Connecting...'; btn.disabled=true;
     myUsername=uname||('Web-'+Math.random().toString(36).slice(2,6).toUpperCase());
     manualDisconnect=false;
+    terminalDisconnectError=null;
     let authErrorShown=false;
     if(ws){
         const oldWs=ws;
@@ -1119,32 +1131,49 @@ async function connect() {
     try {
         btn.innerText='Deriving key...';
         const keys=await deriveSessionKeys(password,sessionId);
-        aesKey=await rmteCrypto.importKey(keys.enc);
+        if(myGen!==connectGen || manualDisconnect) return;
+        const importedKey=await rmteCrypto.importKey(keys.enc);
+        if(myGen!==connectGen || manualDisconnect) return;
+        aesKey=importedKey;
         rawAesKeyBytes=keys.preview;
         ctl=newCtlState(sessionId);
         btn.innerText='Connecting...';
         const sock=new WebSocket(server); sock.binaryType='arraybuffer';
         ws=sock;
         sock.onopen=()=>{
-            if(sock!==ws)return;
+            if(sock!==ws || myGen!==connectGen)return;
             _log.info('WS connected');
             sendRaw(JSON.stringify({type:'auth',role:'viewer',session_id:sessionId,viewer_id:myViewerId,viewer_name:myUsername,auth_token:keys.authToken,protocol_version:'0.8',client:'web'}));
             startPing();
         };
         sock.onclose=e=>{
-            if(sock!==ws)return;
+            if(sock!==ws || myGen!==connectGen)return;
             _log.warn('WS closed',{code:e.code,reason:e.reason});
             stopPing();
+            if(activeUploadEntry && !manualDisconnect && !terminalDisconnectError){
+                uploadQueue.unshift(activeUploadEntry);
+                activeUploadEntry=null;
+            }
             if(fileOpBusy) failFileOp('connection closed');
             const wasConnected=isConnected;
             isConnected=false;
             hostConnected=false;
             const s=document.getElementById('sb-connection');
             if(s){s.innerText='● Disconnected';s.style.color='var(--color-red)';}
-            if(!wasConnected && !hasCompletedAuth){
+            if((!wasConnected && !hasCompletedAuth) || terminalDisconnectError){
+                clearReconnectTimersOnly();
                 btn.innerText='Establish Connection';
                 btn.disabled=false;
-                if(!manualDisconnect && !authErrorShown){
+                if(terminalDisconnectError){
+                    showError(terminalDisconnectError);
+                    showToast('Session stopped: ' + terminalDisconnectError);
+                    if(s){
+                        s.innerText='● Session Ended';
+                        s.style.color='var(--color-red)';
+                        s.title=terminalDisconnectError;
+                    }
+                    hasCompletedAuth=false;
+                } else if(!manualDisconnect && !authErrorShown){
                     const reason=e.reason||(e.code===1006?'Connection closed before authentication (relay unreachable or host offline).':`Connection closed (code ${e.code}).`);
                     showError(reason);
                 }
@@ -1155,7 +1184,7 @@ async function connect() {
             }
         };
         sock.onerror=()=>{
-            if(sock!==ws)return;
+            if(sock!==ws || myGen!==connectGen)return;
             _log.err('WS error');
             if(!isConnected && !hasCompletedAuth){
                 const isWss = (server||'').toLowerCase().startsWith('wss://');
@@ -1169,10 +1198,13 @@ async function connect() {
             }
         };
         sock.onmessage=e=>{rxChain=rxChain.then(async()=>{
-            if(sock!==ws)return;
+            if(sock!==ws || myGen!==connectGen)return;
             try{typeof e.data==='string'?await onText(e.data):await onBinary(new Uint8Array(e.data));}catch(err){_log.err('msg handler',err);}
         });};
-    } catch(e){_log.err('connect',e);showError(e.message);btn.innerText='Establish Connection';btn.disabled=false;}
+    } catch(e){
+        if(myGen!==connectGen) return;
+        _log.err('connect',e);showError(e.message);btn.innerText='Establish Connection';btn.disabled=false;
+    }
 }
 
 function startPing(){
@@ -1338,7 +1370,9 @@ async function onJson(msg) {
     if(msg.type==='auth_success'){
         const wasReconnect = hasCompletedAuth;
         pendingReconnectBadge = wasReconnect;
-        isConnected=true; hasCompletedAuth=true; hostConnected=true;
+        isConnected=true; hasCompletedAuth=true;
+        hostConnected=(msg.host_connected!==undefined)?Boolean(msg.host_connected):true;
+        terminalDisconnectError=null;
         clearReconnectTimer();
         document.getElementById('setup').style.display='none';
         document.getElementById('terminal-container').style.display='flex';
@@ -1361,7 +1395,13 @@ async function onJson(msg) {
             }
         } catch(e) {}
         const s=document.getElementById('sb-connection');
-        if(s){s.innerText='● Connected';s.style.color='var(--color-green)';s.title='Connected (latency warning >= 250ms, high >= 400ms)';}
+        if(s){
+            if(hostConnected){
+                s.innerText='● Connected';s.style.color='var(--color-green)';s.title='Connected (latency warning >= 250ms, high >= 400ms)';
+            } else {
+                s.innerText='● Host Offline';s.style.color='var(--color-orange)';s.title='Connected to relay; waiting for host to reconnect...';
+            }
+        }
         // Tag pre-existing chat messages so reconnect history merge inserts before new live messages.
         const chatBox=document.getElementById('chat-messages');
         if(chatBox){chatBox.querySelectorAll('.chat-msg').forEach(el=>{el.dataset.preReconnect='1';});}
@@ -1383,7 +1423,13 @@ async function onJson(msg) {
         return;
     }
     if(msg.type==='error'){
-        showError(msg.message);
+        const errMsg=String(msg.message||'Authentication rejected');
+        const lower=errMsg.toLowerCase();
+        if(!hasCompletedAuth || lower.includes('invalid password') || lower.includes('session not found') || lower.includes('disabled') || lower.includes('expired') || lower.includes('terminated') || lower.includes('banned')){
+            terminalDisconnectError=errMsg;
+            clearReconnectTimersOnly();
+        }
+        showError(errMsg);
         const btn=document.getElementById('connect-btn');
         if(btn){btn.innerText='Establish Connection';btn.disabled=false;}
         return;
@@ -1441,7 +1487,19 @@ async function onJson(msg) {
         case'tab_created':{
             addTermTabBtn(msg.tab_id, msg.title);
             if(!terminals[msg.tab_id]) initTerminal(msg.tab_id);
-            activateTerminalTab('term-' + msg.tab_id);
+            let isMine=false;
+            if(msg.creator_id){
+                isMine=(msg.creator_id===myViewerId);
+                if(isMine && pendingNewTabRequests>0) pendingNewTabRequests--;
+            } else if(pendingNewTabRequests>0 && msg.title!=='[AI]'){
+                isMine=true;
+                pendingNewTabRequests--;
+            }
+            if(isMine || !activeTerminalTab){
+                activateTerminalTab('term-' + msg.tab_id);
+            } else {
+                showToast(`Opened ${msg.title || ('Tab ' + msg.tab_id)}`);
+            }
             break;
         }
         case'tab_deleted':removeTermTab(msg.tab_id);break;
@@ -1529,6 +1587,7 @@ async function onJson(msg) {
             _log.info('Waiting Tab255',{path:msg.path});
             waitingForFileData=true;
             if(msg.path)pendingEditorPath=msg.path;
+            armFileOpTimer(fileOpKind, msg.path || fileOpLabel, Math.max(FILE_OP_TIMEOUT_MS, 90000));
             break;
         case'ready_for_data':
             if(!isMatchingActiveTransfer(msg.transfer_id)||(fileOpKind!=='save'&&fileOpKind!=='upload')){
@@ -1544,6 +1603,7 @@ async function onJson(msg) {
                 break;
             }
             if(uploadActive){
+                activeUploadEntry=null;
                 showToast(`Uploaded ${basename(msg.path||'')}`);
                 requestDir(currentFilePath);
                 finishUpload();
@@ -1554,11 +1614,21 @@ async function onJson(msg) {
             const p=normalizeDisplayPath((snap&&(!msg.path||normalizeDisplayPath(snap.path)===normalizeDisplayPath(msg.path)))?snap.path:(msg.path||pendingEditorPath));
             const savedBytes=typeof msg.size==='number'?msg.size:(snap?snap.bytes:null);
             const id='file:'+p;
-            if(editorTabs[id]&&(editorTabs[id].cm||editorTabs[id].textarea)){
+            if(editorTabs[id]){
+                const savedTab=editorTabs[id];
                 if(snap&&normalizeDisplayPath(snap.path)===p){
-                    editorTabs[id].original=snap.text;
+                    if(savedTab.cm||savedTab.textarea) savedTab.original=snap.text;
+                    const encoded=new TextEncoder().encode(snap.text);
+                    savedTab.rawBytes=encoded;
+                    savedTab.sizeBytes=typeof savedBytes==='number'?savedBytes:encoded.byteLength;
+                } else if(typeof savedBytes==='number'){
+                    savedTab.sizeBytes=savedBytes;
                 }
+                savedTab.deletedOnHost=false;
                 checkDirty(id);
+                if(savedTab.view==='binary') renderBinaryPaneForTab(savedTab);
+                else if(savedTab.view==='preview') renderPreviewPaneForTab(savedTab);
+                renderTabBar(savedTab);
             }
             setEditorStatus(p,'Saved ✓');
             updateExplorerItemSize(p,savedBytes);
@@ -1686,7 +1756,8 @@ async function onBinary(raw) {
                 view:targetView,
                 forceBinary:verdictIsBinary,
                 forceText:(targetView==='text'||targetView==='code'),
-                readOnlyBinary:isForcedBinaryText
+                readOnlyBinary:isForcedBinaryText,
+                refreshFromHost:true
             });
             return;
         }
@@ -1718,7 +1789,7 @@ function updateWorkbenchCollapseState(){
     const mainArea = document.getElementById('main-area');
     const wbTop = document.getElementById('workbench-top');
     const hasFiles = Object.keys(editorTabs).length > 0;
-    const hideTop = !hasFiles && !webPreviewOpen && !terminalPanelHidden;
+    const hideTop = !hasFiles && !webPreviewOpen && !terminalPanelHidden && !terminalPanelCollapsed;
     if(mainArea) mainArea.classList.toggle('workbench-no-top', hideTop);
     if(wbTop) wbTop.classList.toggle('editor-collapsed', !hasFiles && webPreviewOpen);
 }
@@ -2164,7 +2235,8 @@ function removeTermTab(tabId){
     }
 }
 function requestNewTab(){
-    sendJson({type: 'control', action: 'request_new_tab'});
+    if(ws && ws.readyState === 1) pendingNewTabRequests++;
+    sendJson({type: 'control', action: 'request_new_tab', creator_id: myViewerId});
     if(terminalPanelHidden){
         hideTerminalPanel(false);
     }
@@ -2464,7 +2536,7 @@ function renderPreviewPaneForTab(tabState){
         const srcText = getTabLiveTextForRender(tabState);
         const frame = document.createElement('iframe');
         frame.className = 'sandbox-preview-frame';
-        frame.setAttribute('sandbox', '');
+        frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
         frame.srcdoc = renderMarkdownHtml(srcText);
         pane.appendChild(frame);
         return;
@@ -2515,6 +2587,16 @@ function renderPreviewPaneForTab(tabState){
     }
 }
 
+async function downloadTabRawBytes(tabState){
+    if(!tabState || !tabState.rawBytes) return;
+    if(isEditorDirty(tabState)){
+        const ok = await uiConfirm('This file has unsaved edits. Download the last saved copy instead? (Save first if you want your latest changes.)', { title: 'Unsaved Changes', okText: 'Download Saved', danger: false });
+        if(!ok) return;
+    }
+    const savedName = triggerBytesDownload(tabState.rawBytes, basename(tabState.path));
+    showToast(`Downloaded ${savedName}`);
+}
+
 function renderBinaryPaneForTab(tabState){
     const cont = tabState.contEl;
     if(!cont) return;
@@ -2540,10 +2622,7 @@ function renderBinaryPaneForTab(tabState){
         const dlMainBtn = document.createElement('button');
         dlMainBtn.className = 'editor-btn-secondary';
         dlMainBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download (${fmtSize(byteLen)})</span>`;
-        dlMainBtn.onclick = () => {
-            const savedName = triggerBytesDownload(tabState.rawBytes, basename(tabState.path));
-            showToast(`Downloaded ${savedName}`);
-        };
+        dlMainBtn.onclick = () => downloadTabRawBytes(tabState);
         bpActions.appendChild(dlMainBtn);
     }
 
@@ -2696,10 +2775,7 @@ function renderTabBar(tabState){
         dlBtn.className = 'editor-btn-secondary';
         dlBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download</span>`;
         dlBtn.title = 'Download file';
-        dlBtn.onclick = () => {
-            const savedName = triggerBytesDownload(tabState.rawBytes, basename(tabState.path));
-            showToast(`Downloaded ${savedName}`);
-        };
+        dlBtn.onclick = () => downloadTabRawBytes(tabState);
         actions.appendChild(dlBtn);
     }
 
@@ -2762,7 +2838,7 @@ function openEditorTab(path, text, opts = false){
 
     if(editorTabs[id]){
         const existing = editorTabs[id];
-        if(o.view){
+        if(o.view && !o.refreshFromHost){
             switchTabView(existing, o.view, { readOnlyBinary: readOnlyBinary ? true : undefined });
             activateEditorTab(id);
             return;
@@ -2781,16 +2857,24 @@ function openEditorTab(path, text, opts = false){
             existing.original = text;
             existing.rawBytes = rawBytes;
             existing.sizeBytes = rawBytes.byteLength;
+            existing.isBinaryData = forceBinary;
+            existing.deletedOnHost = false;
             checkDirty(id);
-            if(existing.view === 'preview') renderPreviewPaneForTab(existing);
-            renderTabBar(existing);
+            if(o.view && existing.view !== o.view){
+                switchTabView(existing, o.view, { readOnlyBinary: readOnlyBinary ? true : undefined });
+            } else {
+                if(existing.view === 'preview') renderPreviewPaneForTab(existing);
+                else if(existing.view === 'binary') renderBinaryPaneForTab(existing);
+                renderTabBar(existing);
+            }
             activateEditorTab(id);
             return;
         }
         existing.rawBytes = rawBytes;
         existing.sizeBytes = rawBytes.byteLength;
         existing.isBinaryData = forceBinary || existing.isBinaryData;
-        switchTabView(existing, existing.view || defaultView);
+        existing.deletedOnHost = false;
+        switchTabView(existing, o.view || existing.view || defaultView, { readOnlyBinary: readOnlyBinary ? true : undefined });
         activateEditorTab(id);
         return;
     }
@@ -2945,6 +3029,7 @@ async function sendPendingFile(){
     }
     const d=pendingFileBytes;
     pendingFileBytes=null;
+    armFileOpTimer(fileOpKind || 'save', fileOpLabel, timeoutForPayloadBytes(d.byteLength));
     try{
         await sendDataChannel(d);
     }catch(e){
@@ -3060,6 +3145,48 @@ function requestDir(p){
     sendJson({type:'control',action:'req_dir',path:rawPath,request_id:requestId});
 }
 
+function moveEditorTabDomAndKey(oldId, newId, displayPath){
+    const et = editorTabs[oldId];
+    if(!et || newId === oldId) return;
+    const oldPath = et.path;
+    delete editorTabs[oldId];
+    et.id = newId;
+    et.path = displayPath;
+    editorTabs[newId] = et;
+
+    const tabEl = document.getElementById('tab-' + CSS.escape(oldId));
+    if(tabEl){
+        tabEl.id = 'tab-' + CSS.escape(newId);
+        const titleEl = tabEl.querySelector('.tab-title-text');
+        if(titleEl) titleEl.innerText = basename(displayPath);
+        const iconEl = tabEl.querySelector('.tab-icon');
+        if(iconEl) iconEl.innerHTML = fileIcon(displayPath);
+    }
+    const cont = document.getElementById('content-' + CSS.escape(oldId));
+    if(cont){
+        cont.id = 'content-' + CSS.escape(newId);
+        const pathEl = cont.querySelector('.editor-path');
+        if(pathEl) pathEl.innerText = displayPath;
+        const statusEl = document.getElementById('estatus-' + CSS.escape(oldId));
+        if(statusEl) statusEl.id = 'estatus-' + CSS.escape(newId);
+        const imgEl = document.getElementById('img-el-' + CSS.escape(oldId));
+        if(imgEl){
+            imgEl.id = 'img-el-' + CSS.escape(newId);
+            imgEl.alt = basename(displayPath);
+        }
+        const dimEl = document.getElementById('img-dim-' + CSS.escape(oldId));
+        if(dimEl) dimEl.id = 'img-dim-' + CSS.escape(newId);
+        et.mediaKind = getMediaKind(displayPath);
+        if(et.cm && !et.syntaxOverride) et.cm.setOption('mode', getCodeMirrorMode(displayPath));
+        renderTabBar(et);
+    }
+    if(activeEditorTab === oldId) activeEditorTab = newId;
+    const curPath = normalizeDisplayPath(oldPath);
+    if(pendingEditorPath && normalizeDisplayPath(pendingEditorPath) === curPath) pendingEditorPath = displayPath;
+    if(pendingSaveSnapshot && normalizeDisplayPath(pendingSaveSnapshot.path) === curPath) pendingSaveSnapshot.path = displayPath;
+    checkDirty(newId);
+}
+
 function retargetEditorTabPath(oldPath, newPath){
     const normOld = normalizeDisplayPath(oldPath);
     const normNew = normalizeDisplayPath(newPath);
@@ -3073,41 +3200,20 @@ function retargetEditorTabPath(oldPath, newPath){
         const newId = 'file:' + updatedPath;
         if(newId === oldId) continue;
 
-        delete editorTabs[oldId];
-        et.id = newId;
-        et.path = updatedPath;
-        editorTabs[newId] = et;
-
-        const tabEl = document.getElementById('tab-' + CSS.escape(oldId));
-        if(tabEl){
-            tabEl.id = 'tab-' + CSS.escape(newId);
-            const titleEl = tabEl.querySelector('.tab-title-text');
-            if(titleEl) titleEl.innerText = basename(updatedPath);
-            const iconEl = tabEl.querySelector('.tab-icon');
-            if(iconEl) iconEl.innerHTML = fileIcon(updatedPath);
-        }
-        const cont = document.getElementById('content-' + CSS.escape(oldId));
-        if(cont){
-            cont.id = 'content-' + CSS.escape(newId);
-            const pathEl = cont.querySelector('.editor-path');
-            if(pathEl) pathEl.innerText = updatedPath;
-            const statusEl = document.getElementById('estatus-' + CSS.escape(oldId));
-            if(statusEl) statusEl.id = 'estatus-' + CSS.escape(newId);
-            const imgEl = document.getElementById('img-el-' + CSS.escape(oldId));
-            if(imgEl){
-                imgEl.id = 'img-el-' + CSS.escape(newId);
-                imgEl.alt = basename(updatedPath);
+        if(editorTabs[newId]){
+            const displaced = editorTabs[newId];
+            if(!isEditorDirty(displaced)){
+                closeEditorTab(newId, true);
+            } else {
+                const orphanId = 'orphaned:' + Date.now() + ':' + updatedPath;
+                displaced.deletedOnHost = true;
+                moveEditorTabDomAndKey(newId, orphanId, updatedPath);
+                const orphanStatusEl = document.getElementById('estatus-' + CSS.escape(orphanId));
+                if(orphanStatusEl) orphanStatusEl.innerText = 'Overwritten (unsaved)';
+                showToast(`${basename(updatedPath)} was overwritten by rename — unsaved edits preserved`);
             }
-            const dimEl = document.getElementById('img-dim-' + CSS.escape(oldId));
-            if(dimEl) dimEl.id = 'img-dim-' + CSS.escape(newId);
-            et.mediaKind = getMediaKind(updatedPath);
-            if(et.cm && !et.syntaxOverride) et.cm.setOption('mode', getCodeMirrorMode(updatedPath));
-            renderTabBar(et);
         }
-        if(activeEditorTab === oldId) activeEditorTab = newId;
-        if(pendingEditorPath && normalizeDisplayPath(pendingEditorPath) === curPath) pendingEditorPath = updatedPath;
-        if(pendingSaveSnapshot && normalizeDisplayPath(pendingSaveSnapshot.path) === curPath) pendingSaveSnapshot.path = updatedPath;
-        checkDirty(newId);
+        moveEditorTabDomAndKey(oldId, newId, updatedPath);
     }
 }
 
@@ -3119,7 +3225,13 @@ function closeDeletedEditorTabs(deletedPath){
         if(!et) continue;
         const curPath = normalizeDisplayPath(et.path);
         if(curPath === normDeleted || curPath.startsWith(normDeleted + '/')){
-            closeEditorTab(id, true);
+            if(isEditorDirty(et)){
+                et.deletedOnHost = true;
+                setEditorStatus(et.path, 'Deleted on host');
+                showToast(`${basename(et.path)} was deleted on host — unsaved tab kept open`);
+            } else {
+                closeEditorTab(id, true);
+            }
         }
     }
 }
@@ -3188,13 +3300,23 @@ async function openFileWithView(path, view, knownSize){
     }
     const norm = normalizeDisplayPath(path);
     const id = 'file:' + norm;
-    if(editorTabs[id] && view){
+    if(editorTabs[id]){
         const existing = editorTabs[id];
+        const targetView = view || existing.view;
         const sz = typeof knownSize === 'number' ? knownSize : (existing.sizeBytes || (existing.rawBytes ? existing.rawBytes.byteLength : 0));
-        if(!(await confirmLargeFileOpen(sz, view, norm))) return false;
-        switchTabView(existing, view);
-        activateEditorTab(id);
-        return true;
+        if(isEditorDirty(existing)){
+            if(view && !(await confirmLargeFileOpen(sz, view, norm))) return false;
+            if(view && view !== existing.view){
+                switchTabView(existing, view);
+            } else {
+                showToast('Unsaved changes preserved in open tab');
+            }
+            activateEditorTab(id);
+            return true;
+        }
+        // Tab is clean: refetch from host so disk updates by collaborators or terminal aren't hidden by stale cache.
+        if(!view && !existing.view && !await confirmLargeFileOpen(sz, getDefaultView(norm, isBinaryFile(norm)), norm)) return false;
+        view = targetView;
     }
     let preConfirmed = false;
     if(typeof knownSize === 'number' && knownSize > 0){
@@ -3222,10 +3344,28 @@ function openFileForEdit(path){
 }
 
 let activeContextMenuEl = null;
-function closeExplorerContextMenu(){
+let activeContextMenuReturnFocus = null;
+let activeContextMenuAnchor = { x: 0, y: 0 };
+function clampContextMenuPosition(menu){
+    if(!menu) return;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const mw = (menu.offsetWidth || 180);
+    const mh = (menu.offsetHeight || 220);
+    const left = Math.max(8, Math.min(activeContextMenuAnchor.x, vw - mw - 8));
+    const top = Math.max(8, Math.min(activeContextMenuAnchor.y, vh - mh - 8));
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+}
+function closeExplorerContextMenu(restoreFocus = false){
     if(activeContextMenuEl){
         activeContextMenuEl.remove();
         activeContextMenuEl = null;
+    }
+    const prev = activeContextMenuReturnFocus;
+    activeContextMenuReturnFocus = null;
+    if(restoreFocus && prev && prev.focus){
+        try { prev.focus(); } catch(e){}
     }
 }
 
@@ -3305,6 +3445,7 @@ function openExplorerContextMenu(x, y, meta){
         subTrigger.onclick = e => {
             e.stopPropagation();
             subWrap.classList.toggle('open');
+            clampContextMenuPosition(menu);
         };
         subWrap.appendChild(subTrigger);
         subWrap.appendChild(subMenu);
@@ -3326,28 +3467,61 @@ function openExplorerContextMenu(x, y, meta){
         });
     }
 
+    activeContextMenuReturnFocus = (typeof document !== 'undefined' && document.activeElement) ? document.activeElement : null;
+    activeContextMenuAnchor = { x, y };
+    menu.setAttribute('role', 'menu');
+    menu.onkeydown = e => {
+        const items = Array.from(menu.querySelectorAll('.fe-ctx-item')).filter(el => {
+            if(!el.closest) return true;
+            const sub = el.closest('.fe-ctx-submenu');
+            if(!sub) return true;
+            const wrap = sub.parentElement;
+            return wrap && wrap.classList.contains('open');
+        });
+        if(!items.length) return;
+        const idx = items.indexOf(document.activeElement);
+        if(e.key === 'ArrowDown'){
+            e.preventDefault();
+            const next = items[(idx + 1) % items.length];
+            if(next && next.focus) next.focus();
+        } else if(e.key === 'ArrowUp'){
+            e.preventDefault();
+            const prev = items[(idx <= 0 ? items.length - 1 : idx - 1)];
+            if(prev && prev.focus) prev.focus();
+        } else if(e.key === 'Escape'){
+            e.preventDefault();
+            closeExplorerContextMenu(true);
+        }
+    };
     document.body.appendChild(menu);
     activeContextMenuEl = menu;
-    const vw = window.innerWidth || 1024;
-    const vh = window.innerHeight || 768;
-    const mw = (menu.offsetWidth || 180);
-    const mh = (menu.offsetHeight || 220);
-    const left = Math.max(8, Math.min(x, vw - mw - 8));
-    const top = Math.max(8, Math.min(y, vh - mh - 8));
-    menu.style.left = left + 'px';
-    menu.style.top = top + 'px';
+    clampContextMenuPosition(menu);
+    const firstItem = menu.querySelector('.fe-ctx-item');
+    if(firstItem && firstItem.focus){
+        try { firstItem.focus(); } catch(e){}
+    }
 }
 
 if(typeof document !== 'undefined' && document.addEventListener){
     document.addEventListener('click', e => {
         if(activeContextMenuEl && !activeContextMenuEl.contains(e.target)){
-            closeExplorerContextMenu();
+            closeExplorerContextMenu(false);
         }
     });
     document.addEventListener('keydown', e => {
         if(e.key === 'Escape' && activeContextMenuEl){
-            closeExplorerContextMenu();
+            closeExplorerContextMenu(true);
         }
+    });
+    document.addEventListener('scroll', e => {
+        if(activeContextMenuEl && !activeContextMenuEl.contains(e.target)){
+            closeExplorerContextMenu(false);
+        }
+    }, true);
+}
+if(typeof window !== 'undefined' && window.addEventListener){
+    window.addEventListener('resize', () => {
+        if(activeContextMenuEl) closeExplorerContextMenu(false);
     });
 }
 
@@ -3565,10 +3739,12 @@ function enqueueUploads(files, targetDir){
 
 function processUploadQueue(){
     if(uploadActive)return;
+    if(!ws || ws.readyState !== 1)return;
     const entry=uploadQueue.shift();
     if(!entry)return;
     if(!tryAcquireFileOp()){uploadQueue.unshift(entry);return;}
     uploadActive=true;
+    activeUploadEntry=entry;
     uploadSingleFile(entry);
 }
 
@@ -4190,13 +4366,21 @@ function exportActivityLog(){
     showToast('Activity log exported!');
 }
 async function disconnectSession(){
-    if(isConnected){
-        const ok = await uiConfirm('Disconnect from this session?', { title: 'Disconnect Session', okText: 'Disconnect', danger: true });
+    const dirtyTabs = Object.values(editorTabs).filter(et => isEditorDirty(et));
+    if(isConnected || reconnectTimer || dirtyTabs.length > 0){
+        let msg = 'Disconnect from this session?';
+        if(dirtyTabs.length > 0){
+            const names = dirtyTabs.slice(0, 5).map(t => basename(t.path)).join(', ');
+            const extra = dirtyTabs.length > 5 ? ` (+${dirtyTabs.length - 5} more)` : '';
+            msg = `Unsaved changes in ${names}${extra} will be lost. Disconnect from this session?`;
+        }
+        const ok = await uiConfirm(msg, { title: 'Disconnect Session', okText: 'Disconnect', danger: true });
         if(!ok) return;
     }
     manualDisconnect=true;
     hasCompletedAuth=false;
     hostConnected=false;
+    terminalDisconnectError=null;
     clearReconnectTimer();
     stopPing();
     const sid=document.getElementById('sessionId').value||sessionStorage.getItem('rmte_active_session');
@@ -4907,6 +5091,7 @@ function toggleTerminalPanel(collapse, silent) {
             panel.classList.add('is-collapsed');
             if (collapseBtn) collapseBtn.innerHTML = svgIcon('chevronUp', { size: 12 });
             if (toggleBtn) toggleBtn.classList.remove('active');
+            updateWorkbenchCollapseState();
         }
         return;
     }
@@ -4920,6 +5105,7 @@ function toggleTerminalPanel(collapse, silent) {
     panel.classList.toggle('is-collapsed', terminalPanelCollapsed);
     if (toggleBtn) toggleBtn.classList.toggle('active', !terminalPanelCollapsed);
     if (collapseBtn) collapseBtn.innerHTML = terminalPanelCollapsed ? svgIcon('chevronUp', { size: 12 }) : svgIcon('minus', { size: 12 });
+    updateWorkbenchCollapseState();
 
     try {
         localStorage.setItem('rmte_terminal_collapsed', terminalPanelCollapsed);

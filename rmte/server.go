@@ -526,12 +526,14 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			s.Viewers[viewerID] = make(map[string]*SafeConn)
 		}
 		s.Viewers[viewerID][connID] = conn
+		hostConnectedNow := s.Host != nil
 		s.Mutex.Unlock()
 
 		conn.WriteJSON(map[string]interface{}{
-			"type":      "auth_success",
-			"viewer_id": viewerID,
-			"conn_id":   connID,
+			"type":           "auth_success",
+			"viewer_id":      viewerID,
+			"conn_id":        connID,
+			"host_connected": hostConnectedNow,
 		})
 		fmt.Printf("Viewer %s connected to session %s (Conn: %s, Protocol: %s)\n", viewerID, sessionID, connID, auth.ProtocolVersion)
 

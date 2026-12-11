@@ -107,12 +107,7 @@ func ensureAITab(conn *SafeConn) (byte, *TabSession, error) {
 
 	createTabWithTitle(newID, conn, "[AI]", true)
 	if conn != nil {
-		_ = conn.WriteJSON(map[string]interface{}{
-			"type":   "control",
-			"action": "tab_created",
-			"tab_id": newID,
-			"title":  "[AI]",
-		})
+		_ = conn.WriteJSON(buildTabCreatedMessage(newID, "[AI]", "ai"))
 	}
 
 	tabsMu.RLock()

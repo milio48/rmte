@@ -527,3 +527,20 @@ func TestHandleReqDirWithID(t *testing.T) {
 		t.Fatalf("expected legacy dir_data without request_id, got %+v", legacyMsg)
 	}
 }
+
+func TestBuildTabCreatedMessage(t *testing.T) {
+	withCreator := buildTabCreatedMessage(2, "Terminal 2", "v-web-abc")
+	if withCreator["action"] != "tab_created" || withCreator["tab_id"] != byte(2) || withCreator["title"] != "Terminal 2" || withCreator["creator_id"] != "v-web-abc" {
+		t.Fatalf("unexpected tab_created with creator_id: %+v", withCreator)
+	}
+
+	aiMsg := buildTabCreatedMessage(3, "[AI]", "ai")
+	if aiMsg["creator_id"] != "ai" || aiMsg["title"] != "[AI]" {
+		t.Fatalf("unexpected AI tab_created message: %+v", aiMsg)
+	}
+
+	legacy := buildTabCreatedMessage(1, "Terminal 1", "")
+	if _, hasCreator := legacy["creator_id"]; hasCreator {
+		t.Fatalf("expected empty creator_id to be omitted, got %+v", legacy)
+	}
+}

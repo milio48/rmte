@@ -653,6 +653,7 @@
         const API_PREFIX = window.location.pathname.replace(/\/$/, '') + '/api';
         let refreshTimer = null;
         let statsInFlight = false;
+        let statsGen = 0;
         let lastActiveHtml = '', lastHistoryHtml = '', lastBanHtml = '';
 
         function formatBytes(bytes) {
@@ -677,29 +678,73 @@
             }
         }
 
+        function clearDashboardDOM() {
+            lastActiveHtml = '';
+            lastHistoryHtml = '';
+            lastBanHtml = '';
+            const textResets = {
+                'metric-sessions': '0',
+                'metric-session-limits': 'Limit: -',
+                'metric-viewers': '0',
+                'metric-viewer-sub': '-',
+                'metric-uptime': '0s',
+                'metric-banned': '0',
+                'metric-lifetime-sessions': 'All-time: 0 sessions',
+                'metric-lifetime-bandwidth': '0 B',
+                'metric-lifetime-sub': '0 B Rx / 0 B Tx',
+                'active-count-badge': '0',
+                'history-count-badge': '0',
+                'banned-count-badge': '0'
+            };
+            Object.entries(textResets).forEach(([id, val]) => {
+                const el = document.getElementById(id);
+                if (el) el.textContent = val;
+            });
+            const a = document.getElementById('active-sessions-tbody');
+            if (a) a.innerHTML = '<tr><td colspan="8" class="empty-state">No active sessions currently running on relay.</td></tr>';
+            const h = document.getElementById('history-sessions-tbody');
+            if (h) h.innerHTML = '<tr><td colspan="7" class="empty-state">No historical sessions recorded yet.</td></tr>';
+            const b = document.getElementById('banned-tbody');
+            if (b) b.innerHTML = '<tr><td colspan="4" class="empty-state">No IPs currently blacklisted.</td></tr>';
+        }
+
         async function fetchStats() {
             if (statsInFlight) return;
             statsInFlight = true;
+            const myGen = statsGen;
+            const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const timer = ac ? setTimeout(() => ac.abort(), 8000) : null;
             try {
-                const res = await fetch(API_PREFIX + '/stats', { credentials: 'same-origin' });
+                const res = await fetch(API_PREFIX + '/stats', {
+                    credentials: 'same-origin',
+                    signal: ac ? ac.signal : undefined
+                });
+                if (myGen !== statsGen) return;
                 if (res.status === 401) {
                     showLogin();
                     return;
                 }
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
+                if (myGen !== statsGen) return;
                 hideLogin();
                 setRefreshStatus(false);
                 renderDashboard(data);
             } catch (err) {
+                if (myGen !== statsGen) return;
                 console.error('Failed to load stats:', err);
-                setRefreshStatus(true, err && err.message ? err.message : 'network error');
+                const msg = (err && err.name === 'AbortError') ? 'request timed out' : (err && err.message ? err.message : 'network error');
+                setRefreshStatus(true, msg);
             } finally {
+                if (timer) clearTimeout(timer);
                 statsInFlight = false;
             }
         }
 
         function showLogin() {
+            statsGen++;
+            clearDashboardDOM();
+            setRefreshStatus(false);
             document.getElementById('login-view').style.display = 'flex';
             if (refreshTimer) {
                 clearInterval(refreshTimer);
@@ -732,6 +777,7 @@
                 });
                 const data = await res.json();
                 if (data.ok) {
+                    statsGen++;
                     document.getElementById('admin-pass-input').value = '';
                     hideLogin();
                     fetchStats();
@@ -748,6 +794,7 @@
         }
 
         async function handleLogout() {
+            statsGen++;
             try {
                 await fetch(API_PREFIX + '/logout', { method: 'POST', credentials: 'same-origin' });
             } finally {
