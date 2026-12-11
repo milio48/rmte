@@ -18,9 +18,15 @@ func setDetachedSysProcAttr(cmd *exec.Cmd) {
 }
 
 func killPid(pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid PID %d", pid)
+	}
+	if !isPidAlive(pid) {
+		return fmt.Errorf("%w: PID %d", errProcessNotFound, pid)
+	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
 		if err == syscall.ESRCH {
-			return nil
+			return fmt.Errorf("%w: PID %d", errProcessNotFound, pid)
 		}
 		return fmt.Errorf("failed to kill PID %d: %w", pid, err)
 	}

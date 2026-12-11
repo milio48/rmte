@@ -9,6 +9,10 @@ import (
 // runExec connects to the remote host as a headless bot and executes a command,
 // waiting for completion, printing stdout to the local stdout, errors to stderr, and returning the remote exit code.
 func runExec(serverURL, sessionID, password, name, cmd string, timeout int, background bool, tabName string, insecure bool) int {
+	return runExecWithArgs(serverURL, sessionID, password, name, cmd, nil, timeout, background, tabName, insecure)
+}
+
+func runExecWithArgs(serverURL, sessionID, password, name, cmd string, args []string, timeout int, background bool, tabName string, insecure bool) int {
 	if insecure {
 		setupTLSConfig(true)
 	}
@@ -20,7 +24,7 @@ func runExec(serverURL, sessionID, password, name, cmd string, timeout int, back
 	}
 	defer bot.Close()
 
-	stdout, exitCode, err := bot.ExecCommand(cmd, timeout, background, tabName)
+	stdout, exitCode, err := bot.ExecCommandWithArgs(cmd, args, timeout, background, tabName, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Execution error: %v\n", err)
 		if stdout != "" {

@@ -1484,6 +1484,12 @@ button:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
     white-space: nowrap;
     flex-grow: 1;
 }
+.user-item .user-self-tag {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--color-ink-muted);
+    margin-left: 2px;
+}
 .user-item .user-tab-badge {
     font-size: 9px;
     font-family: var(--font-mono);

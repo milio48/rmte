@@ -18,18 +18,27 @@ func setDetachedSysProcAttr(cmd *exec.Cmd) {
 }
 
 func killPid(pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid PID %d", pid)
+	}
+	if !isPidAlive(pid) {
+		return fmt.Errorf("%w: PID %d", errProcessNotFound, pid)
+	}
+
 	// First try taskkill /T /F to kill the process and its child tree
 	cmd := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
 	if err := cmd.Run(); err == nil {
 		return nil
+	}
+	if !isPidAlive(pid) {
+		return fmt.Errorf("%w: PID %d", errProcessNotFound, pid)
 	}
 
 	// Fallback to direct process termination
 	h, err := syscall.OpenProcess(syscall.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
 		if errno, ok := err.(syscall.Errno); ok && (errno == 87 || errno == 2) {
-			// Process does not exist (already terminated)
-			return nil
+			return fmt.Errorf("%w: PID %d", errProcessNotFound, pid)
 		}
 		return fmt.Errorf("failed to open process %d: %w", pid, err)
 	}

@@ -409,6 +409,11 @@ func (b *BotClient) ExecCommand(command string, timeoutSec int, background bool,
 
 // ExecCommandInTab executes a command on the remote host tab with an optional tab mode ("new" for an isolated ephemeral tab).
 func (b *BotClient) ExecCommandInTab(command string, timeoutSec int, background bool, tabName string, tabMode string) (string, int, error) {
+	return b.ExecCommandWithArgs(command, nil, timeoutSec, background, tabName, tabMode)
+}
+
+// ExecCommandWithArgs executes a command on the remote host tab, optionally sending argv tokens for multi-arg commands.
+func (b *BotClient) ExecCommandWithArgs(command string, args []string, timeoutSec int, background bool, tabName string, tabMode string) (string, int, error) {
 	b.execMu.Lock()
 	defer b.execMu.Unlock()
 
@@ -431,6 +436,9 @@ func (b *BotClient) ExecCommandInTab(command string, timeoutSec int, background 
 		"command":         command,
 		"background":      background,
 		"timeout_seconds": timeoutSec,
+	}
+	if len(args) > 1 {
+		msg["args"] = args
 	}
 	if tabName != "" {
 		msg["tab_name"] = tabName

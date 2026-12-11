@@ -339,6 +339,53 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 	return cleanOutput, exitCode, nil
 }
 
+func isSafeBareExecArg(arg string) bool {
+	if arg == "" {
+		return false
+	}
+	for i := 0; i < len(arg); i++ {
+		c := arg[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '_', '.', '/', ':', '=', ',', '@', '+', '-':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func formatPOSIXExecArgs(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if isSafeBareExecArg(a) {
+			parts[i] = a
+		} else {
+			parts[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatPowerShellExecArgs(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if isSafeBareExecArg(a) {
+			parts[i] = a
+		} else {
+			quoted := "'" + strings.ReplaceAll(a, "'", "''") + "'"
+			if i == 0 {
+				quoted = "& " + quoted
+			}
+			parts[i] = quoted
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
 func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 	targetConn, _ := ctrl["target_conn"].(string)
 	opts := getHostOptions()
@@ -355,6 +402,21 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 	}
 
 	command, _ := ctrl["command"].(string)
+	if rawArgs, ok := ctrl["args"].([]interface{}); ok && len(rawArgs) > 1 {
+		argList := make([]string, 0, len(rawArgs))
+		for _, item := range rawArgs {
+			if s, ok := item.(string); ok {
+				argList = append(argList, s)
+			}
+		}
+		if len(argList) > 1 {
+			if runtime.GOOS == "windows" {
+				command = formatPowerShellExecArgs(argList)
+			} else {
+				command = formatPOSIXExecArgs(argList)
+			}
+		}
+	}
 	if command == "" {
 		conn.WriteJSON(map[string]interface{}{
 			"type":        "control",

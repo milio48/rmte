@@ -19,7 +19,7 @@ let connectGen = 0, terminalDisconnectError = null;
 let reconnectAttempt = 0, reconnectTimer = null, reconnectCountdown = null;
 const RECONNECT_BASE = 2000, RECONNECT_MAX = 30000;
 let waitingForFileData = false, pendingFileBytes = null, pendingSaveSnapshot = null, pendingEditorPath = null;
-let pendingDownload = false, pendingDownloadName = null, pendingOpenView = null, pendingSizeConfirmed = false;
+let pendingDownload = false, pendingDownloadName = null, pendingOpenView = null, pendingSizeConfirmed = false, pendingReadHash = null;
 let uploadQueue = [], uploadActive = false, activeUploadEntry = null, fileOpBusy = false;
 let pendingNewTabRequests = 0;
 let fileOpTimer = null, fileOpKind = null, fileOpLabel = '';
@@ -905,6 +905,7 @@ function resetFileOpState(){
     pendingDownloadName = null;
     pendingOpenView = null;
     pendingSizeConfirmed = false;
+    pendingReadHash = null;
     currentTransferId = 0;
     uploadActive = false;
     activeUploadEntry = null;
@@ -1598,6 +1599,7 @@ async function onJson(msg) {
             _log.info('Waiting Tab255',{path:msg.path});
             waitingForFileData=true;
             if(msg.path)pendingEditorPath=msg.path;
+            pendingReadHash=msg.hash||null;
             armFileOpTimer(fileOpKind, msg.path || fileOpLabel, Math.max(FILE_OP_TIMEOUT_MS, 90000));
             break;
         case'ready_for_data':
@@ -1636,6 +1638,7 @@ async function onJson(msg) {
                     savedTab.sizeBytes=savedBytes;
                 }
                 savedTab.deletedOnHost=false;
+                if(msg.hash) savedTab.baseHash=msg.hash;
                 checkDirty(id);
                 if(savedTab.view==='binary') renderBinaryPaneForTab(savedTab);
                 else if(savedTab.view==='preview') renderPreviewPaneForTab(savedTab);
@@ -1674,7 +1677,28 @@ async function onJson(msg) {
             }
             if(msg.transfer_id){
                 if(fileOpBusy && isMatchingActiveTransfer(msg.transfer_id)){
-                    failFileOp(msg.message);
+                    if((msg.code==='CONFLICT' || msg.code==='ENOENT_CONFLICT') && pendingSaveSnapshot && fileOpKind==='save'){
+                        const conflictSnap=pendingSaveSnapshot;
+                        const isDeleted=msg.code==='ENOENT_CONFLICT';
+                        releaseFileOp();
+                        setEditorStatus(conflictSnap.path, isDeleted ? 'Deleted on host' : 'Modified on host');
+                        if(editorTabs[conflictSnap.id] && isDeleted) editorTabs[conflictSnap.id].deletedOnHost = true;
+                        setTimeout(async () => {
+                            const promptMsg = isDeleted
+                                ? `${basename(conflictSnap.path)} was deleted on the host after you opened it. Recreate the file with your edits?`
+                                : `${basename(conflictSnap.path)} was modified externally on the host since you opened it. Overwrite disk changes with your edits?`;
+                            const ok = await uiConfirm(promptMsg, {
+                                title: isDeleted ? 'File Deleted on Host' : 'Save Conflict',
+                                okText: isDeleted ? 'Recreate File' : 'Overwrite Anyway',
+                                danger: true
+                            });
+                            if(ok && editorTabs[conflictSnap.id]){
+                                saveEditor(conflictSnap.id, conflictSnap.path, { force: true });
+                            }
+                        }, 0);
+                    } else {
+                        failFileOp(msg.message);
+                    }
                 } else {
                     _log.warn('Ignoring stale transfer fm_error',{transferId:msg.transfer_id,currentTransferId});
                 }
@@ -1717,7 +1741,8 @@ async function onBinary(raw) {
                 isDl:pendingDownload,
                 dlName:pendingDownloadName||basename(pendingEditorPath)||'download',
                 requestedView:pendingOpenView,
-                sizePreConfirmed:pendingSizeConfirmed
+                sizePreConfirmed:pendingSizeConfirmed,
+                baseHash:pendingReadHash
             };
             const dec=await rmteCrypto.decrypt(iv,aesKey,ct,frameAAD(DIR_TO_VIEWER,DATA_CH,transferId));
             if(currentTransferId!==opSnapshot.transferId || !waitingForFileData){
@@ -1731,6 +1756,7 @@ async function onBinary(raw) {
             const dlName=opSnapshot.dlName;
             const requestedView=opSnapshot.requestedView;
             const sizePreConfirmed=opSnapshot.sizePreConfirmed;
+            const baseHash=opSnapshot.baseHash;
             fileOpDone();
             if(isDl){
                 const savedName=triggerBytesDownload(bytes,dlName);
@@ -1768,7 +1794,8 @@ async function onBinary(raw) {
                 forceBinary:verdictIsBinary,
                 forceText:(targetView==='text'||targetView==='code'),
                 readOnlyBinary:isForcedBinaryText,
-                refreshFromHost:true
+                refreshFromHost:true,
+                baseHash
             });
             return;
         }
@@ -2888,6 +2915,7 @@ function openEditorTab(path, text, opts = false){
             existing.sizeBytes = rawBytes.byteLength;
             existing.isBinaryData = forceBinary;
             existing.deletedOnHost = false;
+            if(o.baseHash !== undefined) existing.baseHash = o.baseHash;
             checkDirty(id);
             if(o.view && existing.view !== o.view){
                 switchTabView(existing, o.view, { readOnlyBinary: readOnlyBinary ? true : undefined });
@@ -2903,6 +2931,7 @@ function openEditorTab(path, text, opts = false){
         existing.sizeBytes = rawBytes.byteLength;
         existing.isBinaryData = forceBinary || existing.isBinaryData;
         existing.deletedOnHost = false;
+        if(o.baseHash !== undefined) existing.baseHash = o.baseHash;
         switchTabView(existing, o.view || existing.view || defaultView, { readOnlyBinary: readOnlyBinary ? true : undefined });
         activateEditorTab(id);
         return;
@@ -2939,6 +2968,7 @@ function openEditorTab(path, text, opts = false){
         readOnly: readOnlyBinary,
         confirmBinarySave: readOnlyBinary,
         unlockedBinaryEditing: false,
+        baseHash: o.baseHash || null,
         rawBytes,
         sizeBytes: byteLen,
         blobUrl: null,
@@ -3025,8 +3055,9 @@ async function closeEditorTab(id, force = false){
     return true;
 }
 
-async function saveEditor(id,path){
+async function saveEditor(id,path,opts){
     const et=editorTabs[id];if(!et || (!et.cm && !et.textarea))return;
+    const forceSave = Boolean(opts && opts.force);
     if(et.readOnly){
         showToast('File is read-only. Click Enable Editing first.');
         return;
@@ -3035,14 +3066,21 @@ async function saveEditor(id,path){
         const ok = await uiConfirm('This file was opened as text from binary/non-UTF-8 data. Saving it as UTF-8 text may corrupt the file. Continue?', { title: 'Save Binary File as Text?', okText: 'Save Anyway', danger: true });
         if(!ok) return;
     }
+    if(et.deletedOnHost && !forceSave){
+        const ok = await uiConfirm(`${basename(path)} was deleted on the host. Save anyway to recreate the file?`, { title: 'File Deleted on Host', okText: 'Recreate File', danger: true });
+        if(!ok) return;
+    }
     if(!beginFileOp('save', path))return;
     currentTransferId=newTransferId();
     const val=getEditorValue(et);
     pendingFileBytes=new TextEncoder().encode(val);
-    pendingSaveSnapshot={path,text:val,bytes:pendingFileBytes.byteLength,transferId:currentTransferId};
+    pendingSaveSnapshot={id,path,text:val,bytes:pendingFileBytes.byteLength,transferId:currentTransferId,force:forceSave};
     pendingEditorPath=path;
     setEditorStatus(path,'Saving...');
-    sendJson({type:'control',action:'prepare_save',path,transfer_id:currentTransferId});
+    const payload={type:'control',action:'prepare_save',path,transfer_id:currentTransferId};
+    if(!forceSave && et.baseHash) payload.base_hash=et.baseHash;
+    if(forceSave) payload.force=true;
+    sendJson(payload);
 }
 
 function setEditorStatus(path,text){
@@ -4021,12 +4059,13 @@ function closeConfirm(result){
 }
 
 // ===== PRESENCE + CHAT =====
-function appendPresenceUserItem(list, name, tid, isBot){
+function appendPresenceUserItem(list, name, tid, isBot, isSelf){
     const tabLabel = String(tid) === '255' ? 'Lobby' : 'Tab ' + tid;
     const iconHtml = isBot ? '<span class="user-bot-badge" title="AI Agent">🤖</span>' : '<span class="dot"></span>';
+    const selfTag = isSelf ? ' <span class="user-self-tag">(You)</span>' : '';
     const item = document.createElement('div');
-    item.className = 'user-item' + (isBot ? ' is-bot' : '');
-    item.innerHTML = `${iconHtml}<span class="user-name">${esc(name)}</span><span class="user-tab-badge">${esc(tabLabel)}</span>`;
+    item.className = 'user-item' + (isBot ? ' is-bot' : '') + (isSelf ? ' is-self' : '');
+    item.innerHTML = `${iconHtml}<span class="user-name">${esc(name)}${selfTag}</span><span class="user-tab-badge">${esc(tabLabel)}</span>`;
     list.appendChild(item);
 }
 
@@ -4046,12 +4085,13 @@ function updatePresence(tabs, botViewers, viewers){
             const trimmed = (v&&v.name ? String(v.name) : vid).trim();
             const tid = v && v.tab_id !== undefined ? v.tab_id : '255';
             const isBot = Boolean((v && v.is_bot) || bots.has(trimmed));
-            appendPresenceUserItem(list, trimmed, tid, isBot);
+            const isSelf = Boolean(vid && vid === myViewerId);
+            appendPresenceUserItem(list, trimmed, tid, isBot, isSelf);
             if(isBot){
                 if(vid) botIds.add(vid);
                 else if(trimmed) botCount++;
             } else if(vid){
-                if(vid !== myViewerId) peerIds.add(vid);
+                if(!isSelf) peerIds.add(vid);
             } else if(trimmed) {
                 peerCount++;
             }
@@ -4063,13 +4103,16 @@ function updatePresence(tabs, botViewers, viewers){
         Object.keys(tabs||{}).forEach(tid=>(tabs[tid]||[]).forEach(name=>{
             const trimmed = (name || '').trim();
             const isBot = bots.has(trimmed);
-            appendPresenceUserItem(list, trimmed, tid, isBot);
+            let isSelf = false;
+            if(!isBot && !skippedSelf && selfName && trimmed === selfName){
+                skippedSelf = true;
+                isSelf = true;
+            }
+            appendPresenceUserItem(list, trimmed, tid, isBot, isSelf);
             if(trimmed){
                 if(isBot){
                     botCount++;
-                } else if(!skippedSelf && selfName && trimmed === selfName){
-                    skippedSelf = true;
-                } else {
+                } else if(!isSelf){
                     peerCount++;
                 }
             }

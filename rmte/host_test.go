@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -542,5 +544,194 @@ func TestBuildTabCreatedMessage(t *testing.T) {
 	legacy := buildTabCreatedMessage(1, "Terminal 1", "")
 	if _, hasCreator := legacy["creator_id"]; hasCreator {
 		t.Fatalf("expected empty creator_id to be omitted, got %+v", legacy)
+	}
+}
+
+func readNextNonEventControl(t *testing.T, client *websocket.Conn) map[string]interface{} {
+	t.Helper()
+	for {
+		mt, data, err := client.ReadMessage()
+		if err != nil {
+			t.Fatalf("read ws frame: %v", err)
+		}
+		if mt != websocket.TextMessage {
+			continue
+		}
+		var msg map[string]interface{}
+		if err := json.Unmarshal(data, &msg); err != nil {
+			t.Fatalf("unmarshal text frame: %v", err)
+		}
+		if msg["action"] == "event_log" {
+			continue
+		}
+		return msg
+	}
+}
+
+func TestHandleRenameFileRefusesOverwrite(t *testing.T) {
+	workDir := newCanonicalTempDir(t)
+	if err := os.WriteFile(filepath.Join(workDir, "src.txt"), []byte("source"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "dst.md"), []byte("keep-me"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWorkDir := hostWorkDir
+	origSandbox := hostSandbox
+	t.Cleanup(func() {
+		hostWorkDir = origWorkDir
+		hostSandbox = origSandbox
+	})
+	hostWorkDir = workDir
+	hostSandbox = true
+
+	conn, client := newTestConnPair(t)
+
+	// 1. Renaming src.txt -> existing dst.md must fail with EEXIST without overwriting dst.md
+	handleRenameFile("src.txt", "dst.md", "v1", conn)
+	errMsg := readNextNonEventControl(t, client)
+	if errMsg["action"] != "fm_error" || errMsg["code"] != "EEXIST" {
+		t.Fatalf("expected EEXIST fm_error, got %+v", errMsg)
+	}
+	if b, err := os.ReadFile(filepath.Join(workDir, "dst.md")); err != nil || string(b) != "keep-me" {
+		t.Fatalf("dst.md must not be overwritten, got err=%v content=%q", err, string(b))
+	}
+	if b, err := os.ReadFile(filepath.Join(workDir, "src.txt")); err != nil || string(b) != "source" {
+		t.Fatalf("src.txt must still exist, got err=%v content=%q", err, string(b))
+	}
+
+	// 2. Explicit overwrite=true succeeds
+	handleRenameFileWithOptions("src.txt", "dst.md", true, "v1", conn)
+	okMsg := readNextNonEventControl(t, client)
+	if okMsg["action"] != "file_renamed" {
+		t.Fatalf("expected file_renamed, got %+v", okMsg)
+	}
+	if b, err := os.ReadFile(filepath.Join(workDir, "dst.md")); err != nil || string(b) != "source" {
+		t.Fatalf("expected dst.md to have overwritten content, got %q", string(b))
+	}
+}
+
+func TestPrepareSaveConflictAndDeleted(t *testing.T) {
+	workDir := newCanonicalTempDir(t)
+	target := filepath.Join(workDir, "doc.txt")
+	if err := os.WriteFile(target, []byte("initial"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWorkDir := hostWorkDir
+	origSandbox := hostSandbox
+	origBuf := getMaxBufferSize()
+	t.Cleanup(func() {
+		hostWorkDir = origWorkDir
+		hostSandbox = origSandbox
+		setMaxBufferSize(origBuf)
+		pendingSaveMu.Lock()
+		pendingSaves = make(map[uint32]*PendingSave)
+		pendingSaveMu.Unlock()
+	})
+	hostWorkDir = workDir
+	hostSandbox = true
+	setMaxBufferSize(1024 * 1024)
+
+	conn, client := newTestConnPair(t)
+
+	// 1. Open file and capture base hash from read_file_start
+	handleReqReadFile("doc.txt", "v1", 101, conn)
+	startMsg := readNextNonEventControl(t, client)
+	baseHash, _ := startMsg["hash"].(string)
+	if baseHash == "" {
+		t.Fatalf("expected non-empty hash in read_file_start, got %+v", startMsg)
+	}
+
+	// 2. Modify externally -> prepare_save without force must reject with CONFLICT
+	if err := os.WriteFile(target, []byte("external-edit"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	handlePrepareSaveWithOptions("doc.txt", "v1", 102, baseHash, false, conn)
+	conflictMsg := readNextNonEventControl(t, client)
+	if conflictMsg["action"] != "fm_error" || conflictMsg["code"] != "CONFLICT" {
+		t.Fatalf("expected CONFLICT fm_error, got %+v", conflictMsg)
+	}
+
+	// 3. force=true overwrites and returns updated hash
+	handlePrepareSaveWithOptions("doc.txt", "v1", 103, baseHash, true, conn)
+	readyMsg := readNextNonEventControl(t, client)
+	if readyMsg["action"] != "ready_for_data" {
+		t.Fatalf("expected ready_for_data on force save, got %+v", readyMsg)
+	}
+	handleDataChannelWrite(103, []byte("forced-save"), conn)
+	savedMsg := readNextNonEventControl(t, client)
+	if savedMsg["action"] != "file_saved" {
+		t.Fatalf("expected file_saved, got %+v", savedMsg)
+	}
+	newHash, _ := savedMsg["hash"].(string)
+	if newHash == "" || newHash == baseHash {
+		t.Fatalf("expected updated hash after save, got %q", newHash)
+	}
+
+	// 4. Delete externally -> prepare_save with hash without force rejects with ENOENT_CONFLICT
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	handlePrepareSaveWithOptions("doc.txt", "v1", 104, newHash, false, conn)
+	delMsg := readNextNonEventControl(t, client)
+	if delMsg["action"] != "fm_error" || delMsg["code"] != "ENOENT_CONFLICT" {
+		t.Fatalf("expected ENOENT_CONFLICT fm_error, got %+v", delMsg)
+	}
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("deleted file must not be recreated when ENOENT_CONFLICT rejected")
+	}
+}
+
+func TestFormatExecArgsQuoting(t *testing.T) {
+	posix := formatPOSIXExecArgs([]string{"python3", "-c", "print('a b')"})
+	if posix != `python3 -c 'print('\''a b'\'')'` {
+		t.Fatalf("unexpected POSIX quoting: %q", posix)
+	}
+	ps := formatPowerShellExecArgs([]string{"python", "-c", "print('a b')"})
+	if ps != `python -c 'print(''a b'')'` {
+		t.Fatalf("unexpected PowerShell quoting: %q", ps)
+	}
+	psSpaceCmd := formatPowerShellExecArgs([]string{"C:\\Program Files\\app.exe", "arg with space"})
+	if psSpaceCmd != `& 'C:\Program Files\app.exe' 'arg with space'` {
+		t.Fatalf("unexpected PowerShell quoted binary: %q", psSpaceCmd)
+	}
+}
+
+func TestStopByTargetErrorsOnMissingPIDAndWorksAcrossCwd(t *testing.T) {
+	// 1. Missing numeric PID must return errProcessNotFound
+	if _, _, err := stopByTarget("99999999"); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("expected errProcessNotFound for missing PID, got %v", err)
+	}
+
+	// 2. Session PID written from dirA can be found from dirB (different cwd)
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+	if err := os.Chdir(dirA); err != nil {
+		t.Fatal(err)
+	}
+	const fakeSession = "stopcrosswdtest"
+	const deadPID = 99999998
+	writeSessionPidFiles(fakeSession, deadPID)
+	t.Cleanup(func() { removeSessionPidFiles(fakeSession, deadPID) })
+
+	if err := os.Chdir(dirB); err != nil {
+		t.Fatal(err)
+	}
+	_, _, stopErr := stopByTarget(fakeSession)
+	if !errors.Is(stopErr, errProcessNotFound) {
+		t.Fatalf("expected errProcessNotFound when stopping stale session from another cwd, got %v", stopErr)
+	}
+	// Stale PID file in os.TempDir should be cleaned up automatically
+	globalPidPath := filepath.Join(os.TempDir(), fmt.Sprintf("rmte-%s.pid", fakeSession))
+	if _, statErr := os.Stat(globalPidPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale global PID file %s to be removed", globalPidPath)
 	}
 }

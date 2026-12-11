@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -103,6 +104,8 @@ type PendingSave struct {
 	Path       string
 	TargetConn string
 	TransferID uint32
+	BaseHash   string
+	Force      bool
 	CreatedAt  time.Time
 }
 
@@ -468,10 +471,9 @@ func runHost(opts HostOptions) {
 	}
 	_ = saveSessionMeta(meta)
 
-	pidFile := fmt.Sprintf("rmte-%s.pid", authResp.SessionID)
-	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0644)
+	writeSessionPidFiles(authResp.SessionID, os.Getpid())
 	defer func() {
-		removeFileIfOwnedByPID(pidFile, os.Getpid())
+		removeSessionPidFiles(authResp.SessionID, os.Getpid())
 		removeSessionMetaIfOwnedByPID(authResp.SessionID, os.Getpid())
 	}()
 
@@ -818,12 +820,14 @@ func runHost(opts HostOptions) {
 				case "prepare_save":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					go handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), conn)
+					baseHash, _ := ctrl["base_hash"].(string)
+					force, _ := ctrl["force"].(bool)
+					go handlePrepareSaveWithOptions(reqPath, targetConn, ctrlTransferID(ctrl), baseHash, force, conn)
 
 				case "prepare_upload":
 					reqPath, _ := ctrl["path"].(string)
 					targetConn, _ := ctrl["target_conn"].(string)
-					go handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), conn) // Same logic as save
+					go handlePrepareSaveWithOptions(reqPath, targetConn, ctrlTransferID(ctrl), "", true, conn) // Same logic as save
 
 				case "create_file":
 					reqPath, _ := ctrl["path"].(string)
@@ -838,8 +842,9 @@ func runHost(opts HostOptions) {
 				case "rename_file":
 					oldPath, _ := ctrl["old_path"].(string)
 					newPath, _ := ctrl["new_path"].(string)
+					overwrite, _ := ctrl["overwrite"].(bool)
 					targetConn, _ := ctrl["target_conn"].(string)
-					go handleRenameFile(oldPath, newPath, targetConn, conn)
+					go handleRenameFileWithOptions(oldPath, newPath, overwrite, targetConn, conn)
 
 				case "delete_file":
 					reqPath, _ := ctrl["path"].(string)
@@ -1245,6 +1250,8 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 		return
 	}
 
+	fileHash := sha256Hex(fileData)
+
 	// Signal: file read starting
 	conn.WriteJSON(map[string]interface{}{
 		"type":        "control",
@@ -1252,6 +1259,7 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 		"target_conn": targetConn,
 		"transfer_id": transferID,
 		"path":        filepath.ToSlash(absPath),
+		"hash":        fileHash,
 	})
 
 	logEvent(conn, "OPEN_FILE", targetConn, fmt.Sprintf("Opened %s (%d bytes)", filepath.ToSlash(absPath), len(fileData)))
@@ -1272,7 +1280,33 @@ func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *Safe
 	conn.WriteMessage(websocket.BinaryMessage, payload)
 }
 
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func checkSaveConflict(absPath, baseHash string, force bool) (string, string) {
+	if force || baseHash == "" {
+		return "", ""
+	}
+	diskBytes, err := os.ReadFile(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "ENOENT_CONFLICT", "file was deleted on host since it was opened"
+		}
+		return "IO_ERROR", fmt.Sprintf("cannot inspect target file: %v", err)
+	}
+	if sha256Hex(diskBytes) != baseHash {
+		return "CONFLICT", "file was modified externally on host since it was opened"
+	}
+	return "", ""
+}
+
 func handlePrepareSave(reqPath, targetConn string, transferID uint32, conn *SafeConn) {
+	handlePrepareSaveWithOptions(reqPath, targetConn, transferID, "", false, conn)
+}
+
+func handlePrepareSaveWithOptions(reqPath, targetConn string, transferID uint32, baseHash string, force bool, conn *SafeConn) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{
@@ -1296,12 +1330,26 @@ func handlePrepareSave(reqPath, targetConn string, transferID uint32, conn *Safe
 		return
 	}
 
+	if conflictCode, conflictMsg := checkSaveConflict(absPath, baseHash, force); conflictCode != "" {
+		conn.WriteJSON(map[string]interface{}{
+			"type":        "control",
+			"action":      "fm_error",
+			"code":        conflictCode,
+			"target_conn": targetConn,
+			"transfer_id": transferID,
+			"message":     conflictMsg,
+		})
+		return
+	}
+
 	ttl := pendingSaveTTL
 	now := time.Now()
 	ps := &PendingSave{
 		Path:       absPath,
 		TargetConn: targetConn,
 		TransferID: transferID,
+		BaseHash:   baseHash,
+		Force:      force,
 		CreatedAt:  now,
 	}
 
@@ -1374,6 +1422,18 @@ func handleDataChannelWrite(transferID uint32, plaintext []byte, conn *SafeConn)
 		return
 	}
 
+	if conflictCode, conflictMsg := checkSaveConflict(absPath, ps.BaseHash, ps.Force); conflictCode != "" {
+		conn.WriteJSON(map[string]interface{}{
+			"type":        "control",
+			"action":      "fm_error",
+			"code":        conflictCode,
+			"target_conn": ps.TargetConn,
+			"transfer_id": ps.TransferID,
+			"message":     conflictMsg,
+		})
+		return
+	}
+
 	// Ensure parent directory exists
 	dir := filepath.Dir(absPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -1398,6 +1458,7 @@ func handleDataChannelWrite(transferID uint32, plaintext []byte, conn *SafeConn)
 		return
 	}
 
+	savedHash := sha256Hex(plaintext)
 	conn.WriteJSON(map[string]interface{}{
 		"type":        "control",
 		"action":      "file_saved",
@@ -1406,6 +1467,7 @@ func handleDataChannelWrite(transferID uint32, plaintext []byte, conn *SafeConn)
 		"path":        ps.Path,
 		"status":      "success",
 		"size":        len(plaintext),
+		"hash":        savedHash,
 	})
 	log.Printf("[FileManager] Saved %s (%d bytes)", ps.Path, len(plaintext))
 	logEvent(conn, "SAVE_FILE", ps.TargetConn, fmt.Sprintf("Saved %s (%d bytes)", filepath.ToSlash(ps.Path), len(plaintext)))
@@ -1726,6 +1788,10 @@ func handleCreateDir(reqPath, targetConn string, conn *SafeConn) {
 }
 
 func handleRenameFile(oldPath, newPath, targetConn string, conn *SafeConn) {
+	handleRenameFileWithOptions(oldPath, newPath, false, targetConn, conn)
+}
+
+func handleRenameFileWithOptions(oldPath, newPath string, overwrite bool, targetConn string, conn *SafeConn) {
 	absOld, err := sanitizePath(oldPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{
@@ -1748,6 +1814,35 @@ func handleRenameFile(oldPath, newPath, targetConn string, conn *SafeConn) {
 		conn.WriteJSON(map[string]interface{}{
 			"type": "control", "action": "fm_error",
 			"target_conn": targetConn, "message": "modifying internal RMTE runtime files is restricted",
+		})
+		return
+	}
+
+	oldInfo, err := os.Stat(absOld)
+	if err != nil {
+		conn.WriteJSON(map[string]interface{}{
+			"type": "control", "action": "fm_error",
+			"target_conn": targetConn, "message": fmt.Sprintf("source not found: %v", err),
+		})
+		return
+	}
+
+	if newInfo, err := os.Stat(absNew); err == nil {
+		// Allow case-only renames on case-insensitive filesystems (os.SameFile == true),
+		// but refuse silently clobbering a distinct existing destination unless overwrite is requested.
+		if !os.SameFile(oldInfo, newInfo) && !overwrite {
+			conn.WriteJSON(map[string]interface{}{
+				"type": "control", "action": "fm_error", "code": "EEXIST",
+				"target_conn": targetConn,
+				"message":     fmt.Sprintf("destination already exists: %s", filepath.Base(absNew)),
+			})
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		conn.WriteJSON(map[string]interface{}{
+			"type": "control", "action": "fm_error",
+			"target_conn": targetConn,
+			"message":     fmt.Sprintf("cannot check destination: %v", err),
 		})
 		return
 	}

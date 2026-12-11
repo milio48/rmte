@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,69 @@ import (
 )
 
 const daemonEnvVar = "_RMTE_DAEMON_CHILD"
+
+var errProcessNotFound = errors.New("process does not exist")
+
+func writeSessionPidFiles(sessionID string, pid int) {
+	if sessionID == "" || pid <= 0 {
+		return
+	}
+	payload := []byte(strconv.Itoa(pid))
+	_ = os.WriteFile(fmt.Sprintf("rmte-%s.pid", sessionID), payload, 0644)
+	globalDir := os.TempDir()
+	_ = os.WriteFile(filepath.Join(globalDir, fmt.Sprintf("rmte-%s.pid", normalizeSessionID(sessionID))), payload, 0644)
+}
+
+func removeSessionPidFiles(sessionID string, pid int) {
+	if sessionID == "" {
+		return
+	}
+	removeFileIfOwnedByPID(fmt.Sprintf("rmte-%s.pid", sessionID), pid)
+	removeFileIfOwnedByPID(filepath.Join(os.TempDir(), fmt.Sprintf("rmte-%s.pid", normalizeSessionID(sessionID))), pid)
+}
+
+func candidatePidPaths(target string) []string {
+	var candidates []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			candidates = append(candidates, clean)
+		}
+	}
+
+	norm := normalizeSessionID(target)
+	pidNames := []string{target}
+	if !strings.HasSuffix(strings.ToLower(target), ".pid") {
+		pidNames = []string{
+			fmt.Sprintf("rmte-%s.pid", target),
+			fmt.Sprintf("rmte-%s.pid", norm),
+			target,
+		}
+	}
+
+	for _, name := range pidNames {
+		add(name)
+	}
+
+	var dirs []string
+	if exePath, err := os.Executable(); err == nil && exePath != "" {
+		dirs = append(dirs, filepath.Dir(exePath))
+	}
+	dirs = append(dirs, os.TempDir())
+	for _, dir := range dirs {
+		for _, name := range pidNames {
+			if !filepath.IsAbs(name) {
+				add(filepath.Join(dir, name))
+			}
+		}
+	}
+	return candidates
+}
 
 func isDaemonChild() bool {
 	return os.Getenv(daemonEnvVar) == "1"
@@ -27,8 +91,7 @@ func markDaemonReady(sessionID string) {
 	}
 
 	if sessionID != "" {
-		pidFile := fmt.Sprintf("rmte-%s.pid", sessionID)
-		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0644)
+		writeSessionPidFiles(sessionID, os.Getpid())
 	}
 
 	fmt.Println("__RMTE_READY__")
@@ -117,6 +180,81 @@ func runAsDaemon() {
 	os.Exit(0)
 }
 
+func stopByTarget(target string) (int, string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return 0, "", fmt.Errorf("session ID or PID is required")
+	}
+
+	// Case 1: Target is a numeric PID
+	if pid, err := strconv.Atoi(target); err == nil && pid > 0 {
+		if err := killPid(pid); err != nil {
+			return pid, "", err
+		}
+		for _, pattern := range []string{"rmte-*.pid", filepath.Join(os.TempDir(), "rmte-*.pid")} {
+			if matches, err := filepath.Glob(pattern); err == nil {
+				for _, pf := range matches {
+					if d, err := os.ReadFile(pf); err == nil && strings.TrimSpace(string(d)) == strconv.Itoa(pid) {
+						_ = os.Remove(pf)
+						sID := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(pf), "rmte-"), ".pid")
+						removeSessionMeta(sID)
+					}
+				}
+			}
+		}
+		return pid, "", nil
+	}
+
+	// Case 2: Target is a session ID (cwd-independent via lock + global PID dirs)
+	normTarget := normalizeSessionID(target)
+	if exePath, err := os.Executable(); err == nil && exePath != "" && normTarget != "" {
+		if lockPID, active := probeSessionLock(exePath, normTarget); active && lockPID > 0 {
+			if err := killPid(lockPID); err != nil {
+				return lockPID, normTarget, err
+			}
+			removeSessionPidFiles(target, lockPID)
+			removeSessionMetaIfOwnedByPID(target, lockPID)
+			removeSessionMetaIfOwnedByPID(normTarget, lockPID)
+			return lockPID, normTarget, nil
+		}
+	}
+
+	var foundPath string
+	var pidStr string
+	for _, cand := range candidatePidPaths(target) {
+		if data, err := os.ReadFile(cand); err == nil {
+			foundPath = cand
+			pidStr = strings.TrimSpace(string(data))
+			break
+		}
+	}
+
+	if foundPath == "" {
+		return 0, normTarget, fmt.Errorf("could not find active lock or PID file for session %q", target)
+	}
+
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		return 0, normTarget, fmt.Errorf("invalid PID %q in file %s", pidStr, foundPath)
+	}
+
+	if err := killPid(pid); err != nil {
+		if errors.Is(err, errProcessNotFound) {
+			_ = os.Remove(foundPath)
+			removeSessionPidFiles(target, pid)
+			sID := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(foundPath), "rmte-"), ".pid")
+			removeSessionMetaIfOwnedByPID(sID, pid)
+		}
+		return pid, normTarget, err
+	}
+
+	_ = os.Remove(foundPath)
+	removeSessionPidFiles(target, pid)
+	sID := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(foundPath), "rmte-"), ".pid")
+	removeSessionMeta(sID)
+	return pid, sID, nil
+}
+
 func cmdStop() {
 	if len(os.Args) < 2 {
 		fmt.Println("Usage: rmte stop <session_id | pid>")
@@ -129,51 +267,17 @@ func cmdStop() {
 		os.Exit(1)
 	}
 
-	// Case 1: Target is a numeric PID
-	if pid, err := strconv.Atoi(target); err == nil && pid > 0 {
-		if err := killPid(pid); err != nil {
+	pid, sessionID, err := stopByTarget(target)
+	if err != nil {
+		if pid > 0 {
 			fatalf("Error stopping process %d: %v", pid, err)
 		}
-		if matches, err := filepath.Glob("rmte-*.pid"); err == nil {
-			for _, pf := range matches {
-				if d, err := os.ReadFile(pf); err == nil && strings.TrimSpace(string(d)) == strconv.Itoa(pid) {
-					_ = os.Remove(pf)
-					sID := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(pf), "rmte-"), ".pid")
-					removeSessionMeta(sID)
-				}
-			}
-		}
+		fatalf("Error: %v", err)
+	}
+
+	if sessionID == "" {
 		fmt.Printf("✅ RMTE background process (PID %d) stopped.\n", pid)
 		return
 	}
-
-	// Case 2: Target is a session ID (look for rmte-<session_id>.pid)
-	pidFilename := target
-	if !strings.HasSuffix(pidFilename, ".pid") {
-		pidFilename = fmt.Sprintf("rmte-%s.pid", target)
-	}
-
-	data, err := os.ReadFile(pidFilename)
-	if err != nil {
-		// Also try without rmte- prefix if user typed whole filename
-		data, err = os.ReadFile(target)
-		if err != nil {
-			fatalf("Error: could not find PID file %q for session %q: %v", pidFilename, target, err)
-		}
-	}
-
-	pidStr := strings.TrimSpace(string(data))
-	pid, err := strconv.Atoi(pidStr)
-	if err != nil || pid <= 0 {
-		fatalf("Error: invalid PID %q in file %s", pidStr, pidFilename)
-	}
-
-	if err := killPid(pid); err != nil {
-		fatalf("Error stopping process %d: %v", pid, err)
-	}
-
-	_ = os.Remove(pidFilename)
-	sessionID := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(pidFilename), "rmte-"), ".pid")
-	removeSessionMeta(sessionID)
 	fmt.Printf("✅ RMTE session %q (PID %d) stopped.\n", target, pid)
 }

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -427,8 +426,7 @@ func cmdServe() {
 		sessLock := mustAcquireSessionLock(instanceID)
 		defer sessLock.Release()
 
-		pidFile := fmt.Sprintf("rmte-%s.pid", instanceID)
-		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0644)
+		writeSessionPidFiles(instanceID, os.Getpid())
 		meta := SessionMeta{
 			SessionID: instanceID,
 			Mode:      modeRelay,
@@ -444,7 +442,7 @@ func cmdServe() {
 		}
 		_ = saveSessionMeta(meta)
 		defer func() {
-			removeFileIfOwnedByPID(pidFile, os.Getpid())
+			removeSessionPidFiles(instanceID, os.Getpid())
 			removeSessionMetaIfOwnedByPID(instanceID, os.Getpid())
 		}()
 
@@ -735,9 +733,16 @@ func cmdExec() {
 	if len(cmdArgs) == 0 {
 		fatalf("Error: command argument is required (e.g. rmte exec --id=... --pass=... -- ls -la)")
 	}
-	cmdStr := strings.Join(cmdArgs, " ")
+	var cmdStr string
+	var forwardArgs []string
+	if len(cmdArgs) == 1 {
+		cmdStr = cmdArgs[0]
+	} else {
+		cmdStr = formatPOSIXExecArgs(cmdArgs)
+		forwardArgs = cmdArgs
+	}
 
-	exitCode := runExec(resolvedServer, resolvedID, resolvedPass, *name, cmdStr, *timeout, *background || *bg, chosenTabName, *insecure || *skipTLS)
+	exitCode := runExecWithArgs(resolvedServer, resolvedID, resolvedPass, *name, cmdStr, forwardArgs, *timeout, *background || *bg, chosenTabName, *insecure || *skipTLS)
 	os.Exit(exitCode)
 }
 
