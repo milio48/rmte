@@ -801,8 +801,12 @@ func runHost(opts HostOptions) {
 				// ===== FILE MANAGER ACTIONS =====
 				case "req_dir":
 					reqPath, _ := ctrl["path"].(string)
+					reqID, _ := ctrl["request_id"].(string)
+					if len(reqID) > 64 {
+						reqID = reqID[:64]
+					}
 					targetConn, _ := ctrl["target_conn"].(string)
-					go handleReqDir(reqPath, targetConn, conn)
+					go handleReqDirWithID(reqPath, reqID, targetConn, conn)
 
 				case "req_read_file":
 					reqPath, _ := ctrl["path"].(string)
@@ -1065,25 +1069,37 @@ func isInternalRmteFile(pathOrName string) bool {
 }
 
 func handleReqDir(reqPath, targetConn string, conn *SafeConn) {
+	handleReqDirWithID(reqPath, "", targetConn, conn)
+}
+
+func handleReqDirWithID(reqPath, reqID, targetConn string, conn *SafeConn) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
-		conn.WriteJSON(map[string]interface{}{
+		errMsg := map[string]interface{}{
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
 			"message":     err.Error(),
-		})
+		}
+		if reqID != "" {
+			errMsg["request_id"] = reqID
+		}
+		conn.WriteJSON(errMsg)
 		return
 	}
 
 	entries, err := os.ReadDir(absPath)
 	if err != nil {
-		conn.WriteJSON(map[string]interface{}{
+		errMsg := map[string]interface{}{
 			"type":        "control",
 			"action":      "fm_error",
 			"target_conn": targetConn,
 			"message":     fmt.Sprintf("cannot read directory: %v", err),
-		})
+		}
+		if reqID != "" {
+			errMsg["request_id"] = reqID
+		}
+		conn.WriteJSON(errMsg)
 		return
 	}
 
@@ -1130,13 +1146,17 @@ func handleReqDir(reqPath, targetConn string, conn *SafeConn) {
 		return strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
 	})
 
-	conn.WriteJSON(map[string]interface{}{
+	resp := map[string]interface{}{
 		"type":        "control",
 		"action":      "dir_data",
 		"target_conn": targetConn,
 		"path":        filepath.ToSlash(absPath),
 		"files":       files,
-	})
+	}
+	if reqID != "" {
+		resp["request_id"] = reqID
+	}
+	conn.WriteJSON(resp)
 }
 
 func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *SafeConn) {

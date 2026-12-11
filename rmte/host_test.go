@@ -471,3 +471,59 @@ func TestPrepareSaveTTLExpirationDeletesPendingSave(t *testing.T) {
 		t.Fatalf("expected ready_for_data for viewer-fresh after expiry, got err=%v msg=%+v", err, msg2)
 	}
 }
+
+func TestHandleReqDirWithID(t *testing.T) {
+	workDir := t.TempDir()
+	subDir := filepath.Join(workDir, "a")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "note.txt"), []byte("hi"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWorkDir := hostWorkDir
+	origSandbox := hostSandbox
+	t.Cleanup(func() {
+		hostWorkDir = origWorkDir
+		hostSandbox = origSandbox
+	})
+	hostWorkDir = workDir
+	hostSandbox = true
+
+	conn, client := newTestConnPair(t)
+
+	// 1. Relative request with request_id echoes request_id on canonical dir_data
+	handleReqDirWithID("a", "dir-42", "viewer-1", conn)
+	var okMsg map[string]interface{}
+	if err := client.ReadJSON(&okMsg); err != nil {
+		t.Fatalf("read dir_data failed: %v", err)
+	}
+	if okMsg["action"] != "dir_data" || okMsg["request_id"] != "dir-42" || okMsg["target_conn"] != "viewer-1" {
+		t.Fatalf("unexpected dir_data response: %+v", okMsg)
+	}
+	wantPath := filepath.ToSlash(subDir)
+	if okMsg["path"] != wantPath {
+		t.Fatalf("expected canonical path %q, got %v", wantPath, okMsg["path"])
+	}
+
+	// 2. Error response also echoes request_id
+	handleReqDirWithID("missing-dir", "dir-43", "viewer-1", conn)
+	var errMsg map[string]interface{}
+	if err := client.ReadJSON(&errMsg); err != nil {
+		t.Fatalf("read fm_error failed: %v", err)
+	}
+	if errMsg["action"] != "fm_error" || errMsg["request_id"] != "dir-43" {
+		t.Fatalf("unexpected fm_error response: %+v", errMsg)
+	}
+
+	// 3. Legacy request without request_id omits request_id field
+	handleReqDir("a", "viewer-legacy", conn)
+	var legacyMsg map[string]interface{}
+	if err := client.ReadJSON(&legacyMsg); err != nil {
+		t.Fatalf("read legacy dir_data failed: %v", err)
+	}
+	if _, hasReqID := legacyMsg["request_id"]; hasReqID {
+		t.Fatalf("expected legacy dir_data without request_id, got %+v", legacyMsg)
+	}
+}

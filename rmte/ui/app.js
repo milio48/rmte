@@ -18,10 +18,12 @@ let isConnected = false, manualDisconnect = false, hasCompletedAuth = false, hos
 let reconnectAttempt = 0, reconnectTimer = null, reconnectCountdown = null;
 const RECONNECT_BASE = 2000, RECONNECT_MAX = 30000;
 let waitingForFileData = false, pendingFileBytes = null, pendingSaveSnapshot = null, pendingEditorPath = null;
-let pendingDownload = false, pendingDownloadName = null, pendingOpenView = null;
+let pendingDownload = false, pendingDownloadName = null, pendingOpenView = null, pendingSizeConfirmed = false;
 let uploadQueue = [], uploadActive = false, fileOpBusy = false;
 let fileOpTimer = null, fileOpKind = null, fileOpLabel = '';
 const FILE_OP_TIMEOUT_MS = 30000;
+const LARGE_TEXT_WARN_BYTES = 2 * 1024 * 1024;
+const LARGE_MEDIA_WARN_BYTES = 15 * 1024 * 1024;
 let pingTimer = null;
 const MAX_LOG_DOM_ITEMS = 500;
 const MAX_CTL_SEEN_STREAMS = 128;
@@ -85,6 +87,34 @@ function isFilesystemRoot(p){
     return norm === '/' || /^[a-zA-Z]:\/$/.test(norm);
 }
 
+function normalizeWindowsDriveCase(p){
+    return String(p || '').replace(/^([a-zA-Z]:\/)/, m => m.toUpperCase());
+}
+function isRelativeDirInput(rawPath){
+    const s = String(rawPath || '').trim();
+    if(!s || s === '.' || s === './') return true;
+    const slash = s.replace(/\\/g, '/');
+    if(!slash.startsWith('/') && !/^[a-zA-Z]:(\/|$)/.test(slash)) return true;
+    return /(^|\/)\.\.?(\/|$)/.test(slash);
+}
+function getLargeFileThreshold(path, view){
+    const ext = getFileExt(path);
+    const v = view || getDefaultView(path, isBinaryFile(path));
+    if(v === 'text' || v === 'code') return LARGE_TEXT_WARN_BYTES;
+    if(v === 'preview' && (MD_EXT.has(ext) || HTML_EXT.has(ext) || ext === 'svg')) return LARGE_TEXT_WARN_BYTES;
+    return LARGE_MEDIA_WARN_BYTES;
+}
+async function confirmLargeFileOpen(byteLen, view, path){
+    const size = Number(byteLen || 0);
+    if(size <= 0) return true;
+    const limit = getLargeFileThreshold(path, view);
+    if(size <= limit) return true;
+    const isEditorLimit = limit === LARGE_TEXT_WARN_BYTES;
+    const msg = isEditorLimit
+        ? `This file is large (${fmtSize(size)}). Opening it in the text/preview view may slow down or freeze your browser. Continue?`
+        : `This media/binary file is large (${fmtSize(size)}). Loading the full payload in browser memory may slow down your tab. Continue?`;
+    return await uiConfirm(msg, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
+}
 function getFileExt(p){
     const fn = basename(p);
     const dot = fn.lastIndexOf('.');
@@ -170,11 +200,13 @@ function saveViewPref(path, view){
 function getApplicableViewers(path, forceBinary = false){
     const ext = getFileExt(path);
     if(ext === 'svg'){
-        return [
+        const list = [
             { id: 'preview', label: 'Preview' },
             { id: 'code', label: 'Code' },
             { id: 'download', label: 'Download' }
         ];
+        if(forceBinary) list.splice(2, 0, { id: 'binary', label: 'Hex / Binary' });
+        return list;
     }
     if(IMAGE_EXT.has(ext)){
         return [
@@ -185,18 +217,22 @@ function getApplicableViewers(path, forceBinary = false){
         ];
     }
     if(MD_EXT.has(ext)){
-        return [
+        const list = [
             { id: 'preview', label: 'Preview' },
             { id: 'code', label: 'Code' },
             { id: 'download', label: 'Download' }
         ];
+        if(forceBinary) list.splice(2, 0, { id: 'binary', label: 'Hex / Binary' });
+        return list;
     }
     if(HTML_EXT.has(ext)){
-        return [
+        const list = [
             { id: 'preview', label: 'Preview' },
             { id: 'code', label: 'Code' },
             { id: 'download', label: 'Download' }
         ];
+        if(forceBinary) list.splice(2, 0, { id: 'binary', label: 'Hex / Binary' });
+        return list;
     }
     if(PDF_EXT.has(ext) || AUDIO_EXT.has(ext) || VIDEO_EXT.has(ext)){
         return [
@@ -864,11 +900,16 @@ function resetFileOpState(){
     pendingDownload = false;
     pendingDownloadName = null;
     pendingOpenView = null;
+    pendingSizeConfirmed = false;
     currentTransferId = 0;
     uploadActive = false;
     fileOpBusy = false;
     fileOpKind = null;
     fileOpLabel = '';
+}
+function isMatchingActiveTransfer(msgTransferId){
+    const tid = Number(msgTransferId || 0) >>> 0;
+    return currentTransferId !== 0 && tid !== 0 && tid === currentTransferId;
 }
 function armFileOpTimer(kind, label){
     clearFileOpTimer();
@@ -908,8 +949,8 @@ function failFileOp(reason){
     const detail = reason ? `: ${reason}` : '';
     showToast(`${opName} failed${opTarget}${detail}`);
 }
-function detectBinaryPayload(bytes){
-    if(!bytes || bytes.byteLength === 0) return { isBinary: false, text: '' };
+function detectBinaryPrefix(bytes){
+    if(!bytes || bytes.byteLength === 0) return { isBinary: false };
     const scanLen = Math.min(bytes.byteLength, 65536);
     let ctrl = 0;
     for(let i = 0; i < scanLen; i++){
@@ -922,6 +963,12 @@ function detectBinaryPayload(bytes){
     if(ctrl > 4 && (ctrl / scanLen) > 0.02){
         return { isBinary: true, reason: 'control characters' };
     }
+    return { isBinary: false };
+}
+function detectBinaryPayload(bytes){
+    const prefixVerdict = detectBinaryPrefix(bytes);
+    if(prefixVerdict.isBinary) return prefixVerdict;
+    if(!bytes || bytes.byteLength === 0) return { isBinary: false, text: '' };
     try {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         return { isBinary: false, text };
@@ -1172,7 +1219,7 @@ const RELAY_PLAIN_ACTIONS=new Set(['pong','host_status','session_closed']);
 let ctl=null, rxChain=Promise.resolve();
 function newCtlState(sessionId){
     const id=Array.from(rmteCrypto.randomBytes(16)).map(b=>b.toString(16).padStart(2,'0')).join('');
-    return {sessionId:normalizeSessionId(sessionId), stream:id, seq:0, epoch:null, seen:new Map(), queue:[], tx:Promise.resolve()};
+    return {sessionId:normalizeSessionId(sessionId), stream:id, seq:0, epoch:null, seen:new Map(), evicted:new Set(), queue:[], tx:Promise.resolve()};
 }
 function ctlAAD(dir){
     const enc=new TextEncoder(), p=enc.encode(CTL_AAD_PREFIX), sid=enc.encode(ctl.sessionId);
@@ -1203,14 +1250,20 @@ async function openCtl(outer){
     const plain=await rmteCrypto.decrypt(raw.slice(0,12),aesKey,raw.slice(12),ctlAAD(DIR_TO_VIEWER));
     const inner=JSON.parse(new TextDecoder().decode(plain));
     if(!inner||typeof inner.s!=='string'||!(inner.n>0)||!inner.m)throw new Error('malformed envelope');
+    if(ctl.evicted&&ctl.evicted.has(inner.s))throw new Error('retired control stream');
     const last=ctl.seen.get(inner.s)||0;
     if(inner.n<=last)throw new Error('replayed control message');
     ctl.seen.delete(inner.s);
     ctl.seen.set(inner.s,inner.n);
     while(ctl.seen.size>MAX_CTL_SEEN_STREAMS){
-        const oldestKey=ctl.seen.keys().next().value;
-        if(oldestKey===undefined)break;
-        ctl.seen.delete(oldestKey);
+        let victimKey;
+        for(const k of ctl.seen.keys()){
+            if(k!==ctl.epoch){ victimKey=k; break; }
+        }
+        if(victimKey===undefined) victimKey=ctl.seen.keys().next().value;
+        if(victimKey===undefined)break;
+        ctl.seen.delete(victimKey);
+        if(ctl.evicted) ctl.evicted.add(victimKey);
     }
     if(ctl.epoch!==inner.s){
         ctl.epoch=inner.s;
@@ -1450,10 +1503,18 @@ async function onJson(msg) {
         case'dir_data':{
             const incomingNorm=normalizeDisplayPath(msg.path||'/');
             if(activeDirRequest){
-                const expected=activeDirRequest.normPath;
-                if(expected!=='./' && expected!=='.' && incomingNorm.toLowerCase()!==expected.toLowerCase()){
-                    _log.warn('Ignoring stale dir_data',{incoming:incomingNorm,expected});
-                    break;
+                if(msg.request_id){
+                    if(msg.request_id!==activeDirRequest.requestId){
+                        _log.warn('Ignoring stale dir_data by request_id',{incoming:msg.request_id,expected:activeDirRequest.requestId});
+                        break;
+                    }
+                } else if(!isRelativeDirInput(activeDirRequest.requestedPath)){
+                    const expected=normalizeWindowsDriveCase(activeDirRequest.normPath);
+                    const actual=normalizeWindowsDriveCase(incomingNorm);
+                    if(actual!==expected){
+                        _log.warn('Ignoring stale dir_data',{incoming:incomingNorm,expected:activeDirRequest.normPath});
+                        break;
+                    }
                 }
                 clearDirLoadingState();
             }
@@ -1461,18 +1522,27 @@ async function onJson(msg) {
             break;
         }
         case'read_file_start':
-            if(msg.transfer_id&&currentTransferId&&msg.transfer_id!==currentTransferId)break;
+            if(!isMatchingActiveTransfer(msg.transfer_id)||(fileOpKind!=='open'&&fileOpKind!=='download')){
+                _log.warn('Ignoring stale read_file_start',{transferId:msg.transfer_id,currentTransferId,fileOpKind});
+                break;
+            }
             _log.info('Waiting Tab255',{path:msg.path});
             waitingForFileData=true;
             if(msg.path)pendingEditorPath=msg.path;
             break;
         case'ready_for_data':
-            if(msg.transfer_id&&currentTransferId&&msg.transfer_id!==currentTransferId)break;
+            if(!isMatchingActiveTransfer(msg.transfer_id)||(fileOpKind!=='save'&&fileOpKind!=='upload')){
+                _log.warn('Ignoring stale ready_for_data',{transferId:msg.transfer_id,currentTransferId,fileOpKind});
+                break;
+            }
             _log.info('Host ready, sending data');
             await sendPendingFile();
             break;
         case'file_saved':{
-            if(msg.transfer_id&&currentTransferId&&msg.transfer_id!==currentTransferId)break;
+            if(!isMatchingActiveTransfer(msg.transfer_id)||(fileOpKind!=='save'&&fileOpKind!=='upload')){
+                _log.warn('Ignoring stale file_saved',{transferId:msg.transfer_id,currentTransferId,fileOpKind});
+                break;
+            }
             if(uploadActive){
                 showToast(`Uploaded ${basename(msg.path||'')}`);
                 requestDir(currentFilePath);
@@ -1498,8 +1568,7 @@ async function onJson(msg) {
         }
         case'file_created':case'dir_created':
             requestDir(currentFilePath);
-            if(uploadActive) finishUpload();
-            else if(fileOpKind==='fs') fileOpDone();
+            if(fileOpKind==='fs') fileOpDone();
             break;
         case'file_renamed':
             if(msg.old_path&&msg.new_path)retargetEditorTabPath(msg.old_path,msg.new_path);
@@ -1513,13 +1582,27 @@ async function onJson(msg) {
             break;
         case'fm_error':{
             _log.err('FM: '+msg.message);
-            if(!msg.transfer_id && activeDirRequest && fileOpKind !== 'fs' && currentTransferId === 0){
-                clearDirLoadingState(msg.message);
+            if(msg.request_id){
+                if(activeDirRequest && msg.request_id===activeDirRequest.requestId){
+                    clearDirLoadingState(msg.message, true);
+                    showToast(msg.message);
+                } else {
+                    _log.warn('Ignoring stale dir fm_error',{requestId:msg.request_id});
+                }
+                break;
             }
-            const matchesCurrentTransfer = msg.transfer_id
-                ? (msg.transfer_id === currentTransferId)
-                : (currentTransferId === 0);
-            if(fileOpBusy && matchesCurrentTransfer){
+            if(msg.transfer_id){
+                if(fileOpBusy && isMatchingActiveTransfer(msg.transfer_id)){
+                    failFileOp(msg.message);
+                } else {
+                    _log.warn('Ignoring stale transfer fm_error',{transferId:msg.transfer_id,currentTransferId});
+                }
+                break;
+            }
+            if(activeDirRequest && fileOpKind !== 'fs'){
+                clearDirLoadingState(msg.message, true);
+            }
+            if(fileOpBusy && fileOpKind==='fs'){
                 failFileOp(msg.message);
             } else {
                 showToast(msg.message);
@@ -1531,25 +1614,42 @@ async function onJson(msg) {
 }
 async function onBinary(raw) {
     const tabId=raw[0];
+    let expectedTransferId=0;
     try {
         if(tabId===DATA_CH){
             if(raw.byteLength<17){
                 _log.warn('Truncated data-channel frame');
-                if(waitingForFileData||fileOpKind==='open'||fileOpKind==='download')failFileOp('empty data frame');
+                if(fileOpBusy && (waitingForFileData||fileOpKind==='open'||fileOpKind==='download'))failFileOp('empty data frame');
                 return;
             }
             const transferId=new DataView(raw.buffer,raw.byteOffset,raw.byteLength).getUint32(1,false);
-            if(transferId!==currentTransferId){_log.warn('Ignoring data-channel frame for another transfer',{transferId,currentTransferId});return;}
+            if(currentTransferId===0 || transferId!==currentTransferId){
+                _log.warn('Ignoring data-channel frame for another transfer',{transferId,currentTransferId});
+                return;
+            }
+            expectedTransferId=transferId;
             const iv=raw.slice(5,17),ct=raw.slice(17);
             if(ct.length===0){_log.warn('Empty data-channel payload');failFileOp('empty payload');return;}
+            const opSnapshot={
+                transferId,
+                targetPath:pendingEditorPath,
+                isDl:pendingDownload,
+                dlName:pendingDownloadName||basename(pendingEditorPath)||'download',
+                requestedView:pendingOpenView,
+                sizePreConfirmed:pendingSizeConfirmed
+            };
             const dec=await rmteCrypto.decrypt(iv,aesKey,ct,frameAAD(DIR_TO_VIEWER,DATA_CH,transferId));
-            if(!waitingForFileData){_log.warn('Tab255 data but not waiting');return;}
+            if(currentTransferId!==opSnapshot.transferId || !waitingForFileData){
+                _log.warn('Discarding stale decrypted data-channel frame',{transferId:opSnapshot.transferId,currentTransferId,waitingForFileData});
+                return;
+            }
             waitingForFileData=false;
             const bytes=dec instanceof Uint8Array?dec:new Uint8Array(dec);
-            const targetPath=pendingEditorPath;
-            const isDl=pendingDownload;
-            const dlName=pendingDownloadName||basename(targetPath)||'download';
-            const requestedView=pendingOpenView;
+            const targetPath=opSnapshot.targetPath;
+            const isDl=opSnapshot.isDl;
+            const dlName=opSnapshot.dlName;
+            const requestedView=opSnapshot.requestedView;
+            const sizePreConfirmed=opSnapshot.sizePreConfirmed;
             fileOpDone();
             if(isDl){
                 const savedName=triggerBytesDownload(bytes,dlName);
@@ -1558,21 +1658,25 @@ async function onBinary(raw) {
             }
             const mediaKind=getMediaKind(targetPath);
             const isSvg=getFileExt(targetPath)==='svg';
+            const prefixVerdict=(isBinaryFile(targetPath)||(mediaKind==='image'&&!isSvg))
+                ? {isBinary:true}
+                : detectBinaryPrefix(bytes);
+            const prelimView=requestedView||getDefaultView(targetPath,prefixVerdict.isBinary);
+            if(!sizePreConfirmed && !(await confirmLargeFileOpen(bytes.byteLength, prelimView, targetPath))){
+                _log.info('Cancelled opening large file',{path:targetPath,bytes:bytes.byteLength,view:prelimView});
+                return;
+            }
             let text='';
-            let verdictIsBinary=false;
-            if(isBinaryFile(targetPath)){
-                verdictIsBinary=true;
-            } else if(mediaKind==='image'&&!isSvg){
-                verdictIsBinary=true;
-            } else {
+            let verdictIsBinary=prefixVerdict.isBinary;
+            if(!verdictIsBinary){
                 const verdict=detectBinaryPayload(bytes);
                 verdictIsBinary=verdict.isBinary;
                 if(!verdict.isBinary) text=verdict.text;
             }
             const targetView=requestedView||getDefaultView(targetPath,verdictIsBinary);
-            if(targetView==='text'&&verdictIsBinary){
+            if((targetView==='text'||targetView==='code')&&verdictIsBinary){
                 text=new TextDecoder().decode(bytes);
-            } else if((targetView==='code'||targetView==='preview')&&(mediaKind==='markdown'||mediaKind==='html'||isSvg)&&!text){
+            } else if(targetView==='preview'&&(mediaKind==='markdown'||mediaKind==='html'||isSvg)&&!text){
                 text=new TextDecoder().decode(bytes);
             }
             const isForcedBinaryText = (targetView==='text' || targetView==='code') && verdictIsBinary;
@@ -1593,7 +1697,9 @@ async function onBinary(raw) {
         terminals[tabId].term.write(new Uint8Array(dec));
     }catch(e){
         _log.err('Decrypt fail',{tabId,e:e.message});
-        if(tabId===DATA_CH)failFileOp('decryption failed');
+        if(tabId===DATA_CH && expectedTransferId && currentTransferId===expectedTransferId){
+            failFileOp('decryption failed');
+        }
     }
 }
 
@@ -2126,8 +2232,63 @@ function getTabLiveTextForRender(tabState){
     return '';
 }
 
+function shouldTabBeReadOnlyText(tabState, explicitReadOnly){
+    if(!tabState) return Boolean(explicitReadOnly);
+    if(tabState.unlockedBinaryEditing) return false;
+    if(explicitReadOnly === true) return true;
+    return Boolean(tabState.isBinaryData || (isImageFile(tabState.path) && getFileExt(tabState.path) !== 'svg'));
+}
+
+function syncEditorReadOnlyBanner(tabState, pane){
+    if(!pane || !tabState) return;
+    let banner = pane.querySelector('.editor-readonly-banner');
+    if(!tabState.readOnly && !tabState.unlockedBinaryEditing){
+        if(banner) banner.remove();
+        return;
+    }
+    if(!banner){
+        banner = document.createElement('div');
+        banner.className = 'editor-readonly-banner';
+        pane.insertBefore(banner, pane.firstChild);
+    }
+    banner.innerHTML = '';
+    if(tabState.readOnly){
+        const msg = document.createElement('span');
+        msg.textContent = 'Opened binary / non-UTF-8 file as text (read-only). Saving may corrupt binary data.';
+        const unlockBtn = document.createElement('button');
+        unlockBtn.className = 'editor-btn-secondary';
+        unlockBtn.textContent = 'Enable Editing';
+        unlockBtn.onclick = () => {
+            tabState.unlockedBinaryEditing = true;
+            tabState.readOnly = false;
+            tabState.confirmBinarySave = true;
+            if(tabState.cm) tabState.cm.setOption('readOnly', false);
+            if(tabState.textarea) tabState.textarea.readOnly = false;
+            syncEditorReadOnlyBanner(tabState, pane);
+            renderTabBar(tabState);
+        };
+        banner.appendChild(msg);
+        banner.appendChild(unlockBtn);
+    } else {
+        const msg = document.createElement('span');
+        msg.textContent = 'Editing enabled for binary/non-UTF-8 file. Save will ask for confirmation.';
+        banner.appendChild(msg);
+    }
+}
+
+function applyEditorReadOnlyState(tabState, readOnlyBinary){
+    if(!tabState) return;
+    const ro = Boolean(readOnlyBinary) && !tabState.unlockedBinaryEditing;
+    tabState.readOnly = ro;
+    tabState.confirmBinarySave = Boolean(ro || tabState.unlockedBinaryEditing);
+    if(tabState.cm) tabState.cm.setOption('readOnly', tabState.readOnly);
+    if(tabState.textarea) tabState.textarea.readOnly = tabState.readOnly;
+    if(tabState.editorPaneEl) syncEditorReadOnlyBanner(tabState, tabState.editorPaneEl);
+}
+
 function ensureEditorPaneForTab(tabState, initialText, readOnlyBinary){
     if(tabState.editorPaneEl && (tabState.cm || tabState.textarea)){
+        applyEditorReadOnlyState(tabState, readOnlyBinary);
         return;
     }
     const cont = tabState.contEl;
@@ -2142,27 +2303,9 @@ function ensureEditorPaneForTab(tabState, initialText, readOnlyBinary){
 
     const text = typeof initialText === 'string' ? initialText : getTabLiveTextForRender(tabState);
     tabState.original = text;
-    tabState.readOnly = Boolean(readOnlyBinary);
-    tabState.confirmBinarySave = Boolean(readOnlyBinary);
-
-    if(tabState.readOnly){
-        const banner = document.createElement('div');
-        banner.className = 'editor-readonly-banner';
-        banner.innerHTML = `<span>Opened binary / non-UTF-8 file as text (read-only). Saving may corrupt binary data.</span>`;
-        const unlockBtn = document.createElement('button');
-        unlockBtn.className = 'editor-btn-secondary';
-        unlockBtn.innerText = 'Enable Editing';
-        unlockBtn.onclick = () => {
-            tabState.readOnly = false;
-            tabState.confirmBinarySave = true;
-            if(tabState.cm) tabState.cm.setOption('readOnly', false);
-            if(tabState.textarea) tabState.textarea.readOnly = false;
-            renderTabBar(tabState);
-            banner.innerHTML = `<span>Editing enabled for binary/non-UTF-8 file. Save will ask for confirmation.</span>`;
-        };
-        banner.appendChild(unlockBtn);
-        pane.appendChild(banner);
-    }
+    tabState.readOnly = Boolean(readOnlyBinary) && !tabState.unlockedBinaryEditing;
+    tabState.confirmBinarySave = Boolean(tabState.readOnly || tabState.unlockedBinaryEditing);
+    syncEditorReadOnlyBanner(tabState, pane);
 
     let cmInstance = null, taInstance = null;
     if(typeof CodeMirror !== 'undefined'){
@@ -2302,10 +2445,7 @@ function renderPreviewPaneForTab(tabState){
                 fbBtn.innerHTML = `${svgIcon('langText', { size: 14 })}<span>Open as Text Anyway</span>`;
                 fbBtn.onclick = async () => {
                     const bytesNow = tabState.rawBytes;
-                    if(bytesNow && bytesNow.byteLength > 2 * 1024 * 1024){
-                        const ok = await uiConfirm(`This file is large (${fmtSize(bytesNow.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
-                        if(!ok) return;
-                    }
+                    if(!(await confirmLargeFileOpen(bytesNow ? bytesNow.byteLength : 0, 'text', tabState.path))) return;
                     switchTabView(tabState, 'text', { readOnlyBinary: !isSvg });
                 };
                 fb.appendChild(fbBtn);
@@ -2414,10 +2554,7 @@ function renderBinaryPaneForTab(tabState){
     openAnywayBtn.onclick = async () => {
         const bytesNow = tabState.rawBytes;
         const lenNow = bytesNow ? bytesNow.byteLength : byteLen;
-        if(lenNow > 2 * 1024 * 1024){
-            const ok = await uiConfirm(`This file is large (${fmtSize(lenNow)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
-            if(!ok) return;
-        }
+        if(!(await confirmLargeFileOpen(lenNow, 'text', tabState.path))) return;
         const needRO = isBinaryFile(tabState.path) || (bytesNow ? detectBinaryPayload(bytesNow).isBinary : true);
         switchTabView(tabState, 'text', { readOnlyBinary: needRO });
     };
@@ -2482,9 +2619,11 @@ function renderTabBar(tabState){
             btn.className = 'view-toggle-btn' + (tabState.view === v.id ? ' active' : '');
             btn.innerText = v.id === 'binary' ? 'Hex' : (v.id === 'text' ? 'Text' : v.label);
             btn.title = `Switch view to ${v.label}`;
-            btn.onclick = () => {
+            btn.onclick = async () => {
+                const sz = tabState.sizeBytes || (tabState.rawBytes ? tabState.rawBytes.byteLength : 0);
+                if(!(await confirmLargeFileOpen(sz, v.id, tabState.path))) return;
                 saveViewPref(tabState.path, v.id);
-                const ro = v.id === 'text' && (tabState.isBinaryData || (isImageFile(tabState.path) && getFileExt(tabState.path) !== 'svg'));
+                const ro = (v.id === 'text' || v.id === 'code') && shouldTabBeReadOnlyText(tabState);
                 switchTabView(tabState, v.id, { readOnlyBinary: ro });
             };
             seg.appendChild(btn);
@@ -2588,9 +2727,7 @@ function switchTabView(tabState, targetView, opts){
     if(tabState.binaryPaneEl) tabState.binaryPaneEl.style.display = 'none';
 
     if(targetView === 'text' || targetView === 'code'){
-        const needRO = o.readOnlyBinary !== undefined
-            ? o.readOnlyBinary
-            : Boolean(tabState.isBinaryData || (isImageFile(tabState.path) && getFileExt(tabState.path) !== 'svg'));
+        const needRO = shouldTabBeReadOnlyText(tabState, o.readOnlyBinary);
         ensureEditorPaneForTab(tabState, o.initialText, needRO);
         if(tabState.editorPaneEl) tabState.editorPaneEl.style.display = 'flex';
         if(tabState.cm){
@@ -2626,7 +2763,7 @@ function openEditorTab(path, text, opts = false){
     if(editorTabs[id]){
         const existing = editorTabs[id];
         if(o.view){
-            switchTabView(existing, o.view, { readOnlyBinary });
+            switchTabView(existing, o.view, { readOnlyBinary: readOnlyBinary ? true : undefined });
             activateEditorTab(id);
             return;
         }
@@ -2688,6 +2825,7 @@ function openEditorTab(path, text, opts = false){
         syntaxOverride: null,
         readOnly: readOnlyBinary,
         confirmBinarySave: readOnlyBinary,
+        unlockedBinaryEditing: false,
         rawBytes,
         sizeBytes: byteLen,
         blobUrl: null,
@@ -2889,9 +3027,14 @@ function closeAllDrawers(){
         if(b) b.classList.toggle('active', fileManagerOpen);
     }
 }
-function clearDirLoadingState(errMsg){
+function clearDirLoadingState(errMsg, restorePrev){
     if(dirLoadingTimer){ clearTimeout(dirLoadingTimer); dirLoadingTimer=null; }
+    const req=activeDirRequest;
     activeDirRequest=null;
+    if(restorePrev && req && req.prevPath){
+        currentFilePath=req.prevPath;
+        renderBreadcrumb(currentFilePath);
+    }
     const list=document.getElementById('fe-list');
     if(list) list.classList.remove('fe-loading');
     if(errMsg && list && list.children.length === 0){
@@ -2900,20 +3043,21 @@ function clearDirLoadingState(errMsg){
 }
 
 function requestDir(p){
+    const prevPath = currentFilePath || './';
     const rawPath = p || currentFilePath || './';
     const normPath = (rawPath === './' || rawPath === '.') ? rawPath : normalizeDisplayPath(rawPath);
-    currentFilePath = normPath;
     if(dirLoadingTimer){ clearTimeout(dirLoadingTimer); dirLoadingTimer=null; }
     const seq = ++dirRequestSeq;
-    activeDirRequest = { seq, requestedPath: rawPath, normPath };
+    const requestId = 'dir-' + seq + '-' + Math.random().toString(36).slice(2, 6);
+    activeDirRequest = { seq, requestId, prevPath, requestedPath: rawPath, normPath };
     const list = document.getElementById('fe-list');
     if(list) list.classList.add('fe-loading');
     dirLoadingTimer = setTimeout(() => {
         if(!activeDirRequest || activeDirRequest.seq !== seq) return;
-        clearDirLoadingState('Directory listing timed out');
+        clearDirLoadingState('Directory listing timed out', true);
         showToast('Directory listing timed out');
     }, DIR_REQ_TIMEOUT_MS);
-    sendJson({type:'control',action:'req_dir',path:rawPath});
+    sendJson({type:'control',action:'req_dir',path:rawPath,request_id:requestId});
 }
 
 function retargetEditorTabPath(oldPath, newPath){
@@ -3010,8 +3154,8 @@ function renderFileList(path,files){
         if(f.is_dir){list.appendChild(mkItem(svgIcon('folder', { size: 18 }),f.name,'',fp,true,()=>requestDir(fp)));}
         else{list.appendChild(mkItem(fileIcon(f.name, { size: 18 }),f.name,fmtSize(f.size),fp,false,()=>{
             _log.info('Open file',{path:fp,mediaKind:getMediaKind(fp),isText:isTextFile(fp)});
-            openFileWithView(fp, getDefaultView(fp, isBinaryFile(fp)));
-        }));}
+            openFileWithView(fp, getDefaultView(fp, isBinaryFile(fp)), f.size);
+        },{sizeBytes:f.size}));}
     });
 }
 
@@ -3037,25 +3181,36 @@ function downloadFile(path,name,e){
     sendJson({type:'control',action:'req_read_file',path,transfer_id:currentTransferId});
 }
 
-function openFileWithView(path, view){
+async function openFileWithView(path, view, knownSize){
     if(view==='download'){
         downloadFile(path, basename(path));
-        return;
+        return true;
     }
     const norm = normalizeDisplayPath(path);
     const id = 'file:' + norm;
     if(editorTabs[id] && view){
-        switchTabView(editorTabs[id], view);
+        const existing = editorTabs[id];
+        const sz = typeof knownSize === 'number' ? knownSize : (existing.sizeBytes || (existing.rawBytes ? existing.rawBytes.byteLength : 0));
+        if(!(await confirmLargeFileOpen(sz, view, norm))) return false;
+        switchTabView(existing, view);
         activateEditorTab(id);
-        return;
+        return true;
     }
-    if(!beginFileOp('open', norm))return;
+    let preConfirmed = false;
+    if(typeof knownSize === 'number' && knownSize > 0){
+        const intendedView = view || getDefaultView(norm, isBinaryFile(norm));
+        if(!(await confirmLargeFileOpen(knownSize, intendedView, norm))) return false;
+        if(knownSize > getLargeFileThreshold(norm, intendedView)) preConfirmed = true;
+    }
+    if(!beginFileOp('open', norm))return false;
     currentTransferId=newTransferId();
     pendingEditorPath=norm;
     pendingDownload=false;
     pendingDownloadName=null;
     pendingOpenView=view||null;
+    pendingSizeConfirmed=preConfirmed;
     sendJson({type:'control',action:'req_read_file',path:norm,transfer_id:currentTransferId});
+    return true;
 }
 
 function openImageForView(path){
@@ -3122,7 +3277,7 @@ function openExplorerContextMenu(x, y, meta){
         });
     } else {
         const defView = getDefaultView(meta.path, isBinaryFile(meta.path));
-        addContextMenuItem(menu, 'Open', () => openFileWithView(meta.path, defView));
+        addContextMenuItem(menu, 'Open', () => openFileWithView(meta.path, defView, meta.sizeBytes));
 
         // Open With expandable submenu
         const viewers = getApplicableViewers(meta.path, isBinaryFile(meta.path));
@@ -3139,11 +3294,11 @@ function openExplorerContextMenu(x, y, meta){
             vBtn.type = 'button';
             vBtn.className = 'fe-ctx-item' + (v.id === defView ? ' is-default' : '');
             vBtn.innerHTML = `<span>${esc(v.label)}</span>${v.id === defView ? '<span class="fe-ctx-check">✓</span>' : ''}`;
-            vBtn.onclick = e => {
+            vBtn.onclick = async e => {
                 e.stopPropagation();
                 closeExplorerContextMenu();
-                if(v.id !== 'download') saveViewPref(meta.path, v.id);
-                openFileWithView(meta.path, v.id);
+                const started = await openFileWithView(meta.path, v.id, meta.sizeBytes);
+                if(started && v.id !== 'download') saveViewPref(meta.path, v.id);
             };
             subMenu.appendChild(vBtn);
         });
@@ -3199,6 +3354,7 @@ if(typeof document !== 'undefined' && document.addEventListener){
 function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
     const showActions=!(opts&&opts.actions===false);
     const isParent=Boolean(opts&&opts.isParent);
+    const sizeBytes=(opts&&typeof opts.sizeBytes==='number')?opts.sizeBytes:undefined;
     const item=document.createElement('div');item.className='fe-item'+(isDir?' is-dir':'');
     item.dataset.path=normalizeDisplayPath(fullPath);
     const iconEl=document.createElement('span');iconEl.className='fe-icon';iconEl.innerHTML=icon;
@@ -3225,7 +3381,7 @@ function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
         moreBtn.onclick=e=>{
             e.stopPropagation();
             const r=moreBtn.getBoundingClientRect?moreBtn.getBoundingClientRect():{right:120,bottom:120};
-            openExplorerContextMenu(r.right-160, r.bottom+4, {path:fullPath,name,isDir,isParent:false});
+            openExplorerContextMenu(r.right-160, r.bottom+4, {path:fullPath,name,isDir,isParent:false,sizeBytes});
         };
         aDiv.appendChild(renBtn);aDiv.appendChild(delBtn);aDiv.appendChild(moreBtn);
         item.appendChild(aDiv);
@@ -3239,13 +3395,13 @@ function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
         } else if(e.key==='F10'&&e.shiftKey){
             e.preventDefault();
             const r=item.getBoundingClientRect?item.getBoundingClientRect():{left:120,bottom:120};
-            openExplorerContextMenu(r.left+20, r.bottom, {path:fullPath,name,isDir,isParent});
+            openExplorerContextMenu(r.left+20, r.bottom, {path:fullPath,name,isDir,isParent,sizeBytes});
         }
     };
     item.oncontextmenu=e=>{
         e.preventDefault();
         e.stopPropagation();
-        openExplorerContextMenu(e.clientX, e.clientY, {path:fullPath,name,isDir,isParent});
+        openExplorerContextMenu(e.clientX, e.clientY, {path:fullPath,name,isDir,isParent,sizeBytes});
     };
     item.onclick=onclick;return item;
 }
@@ -3419,20 +3575,26 @@ function processUploadQueue(){
 function uploadSingleFile(entry){
     const f = (entry && entry.file) ? entry.file : entry;
     const destDir = normalizeDisplayPath((entry && entry.destDir) || currentFilePath);
+    const tid = newTransferId();
+    const p=(destDir.endsWith('/')?destDir:destDir+'/')+f.name;
+    currentTransferId=tid;
+    pendingEditorPath=p;
+    armFileOpTimer('upload', f.name);
     const r=new FileReader();
-    r.onerror=()=>{failFileOp(`failed to read ${f.name}`);};
+    r.onerror=()=>{
+        if(!uploadActive || currentTransferId!==tid) return;
+        failFileOp(`failed to read ${f.name}`);
+    };
     r.onload=()=>{
+        if(!uploadActive || currentTransferId!==tid) return;
         if(!ws || ws.readyState !== 1){
             failFileOp('not connected');
             return;
         }
         armFileOpTimer('upload', f.name);
         pendingFileBytes=new Uint8Array(r.result);
-        currentTransferId=newTransferId();
-        const p=(destDir.endsWith('/')?destDir:destDir+'/')+f.name;
-        pendingEditorPath=p;
         showToast(`Uploading ${f.name}...`);
-        sendJson({type:'control',action:'prepare_upload',path:p,transfer_id:currentTransferId});
+        sendJson({type:'control',action:'prepare_upload',path:p,transfer_id:tid});
     };
     r.readAsArrayBuffer(f);
 }
