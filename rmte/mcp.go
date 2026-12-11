@@ -343,6 +343,18 @@ func getMCPToolsList() []mcpTool {
 	}
 }
 
+func mcpRequireStringArg(args map[string]interface{}, key string, reqID interface{}) (string, *mcpResponse) {
+	val, _ := args[key].(string)
+	if strings.TrimSpace(val) == "" {
+		return "", &mcpResponse{
+			JSONRPC: "2.0",
+			ID:      reqID,
+			Result:  mcpToolText(fmt.Sprintf("Error: %s parameter is required", key), true),
+		}
+	}
+	return val, nil
+}
+
 func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpResponse {
 	switch req.Method {
 	case "initialize":
@@ -440,6 +452,10 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_read_file":
+			path, errResp := mcpRequireStringArg(callParams.Arguments, "path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -447,7 +463,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock read result for test", false),
 				}
 			}
-			path, _ := callParams.Arguments["path"].(string)
 			data, err := bot.ReadFile(path)
 			if err != nil {
 				return &mcpResponse{
@@ -463,6 +478,10 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_write_file":
+			path, errResp := mcpRequireStringArg(callParams.Arguments, "path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -470,7 +489,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock write result for test", false),
 				}
 			}
-			path, _ := callParams.Arguments["path"].(string)
 			content, _ := callParams.Arguments["content"].(string)
 			err := bot.WriteFile(path, []byte(content))
 			if err != nil {
@@ -487,6 +505,14 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_upload_file":
+			localPath, errResp := mcpRequireStringArg(callParams.Arguments, "local_path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
+			remotePath, errResp := mcpRequireStringArg(callParams.Arguments, "remote_path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -494,8 +520,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock upload result for test", false),
 				}
 			}
-			localPath, _ := callParams.Arguments["local_path"].(string)
-			remotePath, _ := callParams.Arguments["remote_path"].(string)
 			err := bot.UploadFile(localPath, remotePath)
 			if err != nil {
 				return &mcpResponse{
@@ -511,6 +535,14 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_download_file":
+			remotePath, errResp := mcpRequireStringArg(callParams.Arguments, "remote_path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
+			localPath, errResp := mcpRequireStringArg(callParams.Arguments, "local_path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -518,8 +550,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock download result for test", false),
 				}
 			}
-			remotePath, _ := callParams.Arguments["remote_path"].(string)
-			localPath, _ := callParams.Arguments["local_path"].(string)
 			err := bot.DownloadFile(remotePath, localPath)
 			if err != nil {
 				return &mcpResponse{
@@ -595,6 +625,10 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_mkdir":
+			path, errResp := mcpRequireStringArg(callParams.Arguments, "path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -602,7 +636,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock mkdir result for test", false),
 				}
 			}
-			path, _ := callParams.Arguments["path"].(string)
 			if err := bot.CreateDir(path); err != nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -617,6 +650,10 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_delete_file":
+			path, errResp := mcpRequireStringArg(callParams.Arguments, "path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -624,7 +661,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock delete result for test", false),
 				}
 			}
-			path, _ := callParams.Arguments["path"].(string)
 			if err := bot.DeleteFile(path); err != nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -639,6 +675,14 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 			}
 
 		case "rmte_rename_file":
+			oldPath, errResp := mcpRequireStringArg(callParams.Arguments, "old_path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
+			newPath, errResp := mcpRequireStringArg(callParams.Arguments, "new_path", req.ID)
+			if errResp != nil {
+				return errResp
+			}
 			if bot == nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",
@@ -646,8 +690,6 @@ func handleMCPRequest(req mcpRequest, bot *BotClient, tools []mcpTool) *mcpRespo
 					Result:  mcpToolText("Mock rename result for test", false),
 				}
 			}
-			oldPath, _ := callParams.Arguments["old_path"].(string)
-			newPath, _ := callParams.Arguments["new_path"].(string)
 			if err := bot.RenameFile(oldPath, newPath); err != nil {
 				return &mcpResponse{
 					JSONRPC: "2.0",

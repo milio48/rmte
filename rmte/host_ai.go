@@ -386,6 +386,38 @@ func formatPowerShellExecArgs(args []string) string {
 	return strings.Join(parts, " ")
 }
 
+func backgroundCommandPayload(goos string, isPipe bool, command string) []byte {
+	eol := "\n"
+	if goos == "windows" && !isPipe {
+		eol = "\r\n"
+	}
+	return []byte(strings.TrimRight(command, "\r\n") + eol)
+}
+
+func writeBackgroundCommand(tab *TabSession, command string) {
+	if tab == nil || tab.WriteCloser == nil {
+		return
+	}
+	if runtime.GOOS == "windows" && !tab.IsPipe {
+		// ConPTY spawns cmd.exe asynchronously; wait for initial banner/prompt output
+		// before typing the command with CRLF so cmd submits the line reliably.
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			tab.Mutex.Lock()
+			hasOutput := len(tab.Buffer) > 0
+			tab.Mutex.Unlock()
+			if hasOutput {
+				time.Sleep(250 * time.Millisecond)
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	} else {
+		time.Sleep(50 * time.Millisecond)
+	}
+	_, _ = tab.WriteCloser.Write(backgroundCommandPayload(runtime.GOOS, tab.IsPipe, command))
+}
+
 func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 	targetConn, _ := ctrl["target_conn"].(string)
 	opts := getHostOptions()
@@ -459,10 +491,7 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 		tabsMu.RLock()
 		bgTab := tabs[newID]
 		tabsMu.RUnlock()
-		if bgTab != nil {
-			time.Sleep(50 * time.Millisecond)
-			_, _ = bgTab.WriteCloser.Write([]byte(command + "\n"))
-		}
+		writeBackgroundCommand(bgTab, command)
 
 		conn.WriteJSON(map[string]interface{}{
 			"type":        "control",

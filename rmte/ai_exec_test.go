@@ -573,4 +573,26 @@ func TestHandleAIExecTabNewAndReset(t *testing.T) {
 	}
 }
 
+func TestBackgroundCommandPayload(t *testing.T) {
+	cases := []struct {
+		goos   string
+		isPipe bool
+		cmd    string
+		want   string
+	}{
+		{"windows", false, "echo ok", "echo ok\r\n"},
+		{"windows", false, "echo ok\n", "echo ok\r\n"},
+		{"windows", false, "echo ok\r\n", "echo ok\r\n"},
+		{"windows", true, "echo ok", "echo ok\n"},
+		{"linux", false, "echo ok", "echo ok\n"},
+		{"darwin", false, "echo ok\r\n", "echo ok\n"},
+	}
+	for _, tc := range cases {
+		got := string(backgroundCommandPayload(tc.goos, tc.isPipe, tc.cmd))
+		if got != tc.want {
+			t.Errorf("backgroundCommandPayload(%q, %v, %q) = %q, want %q", tc.goos, tc.isPipe, tc.cmd, got, tc.want)
+		}
+	}
+}
+
 var _ = json.Marshal

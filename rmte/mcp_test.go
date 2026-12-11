@@ -457,3 +457,44 @@ func TestMCPToolCallWithRealBot(t *testing.T) {
 		t.Fatalf("rmte_get_info unexpected content: %s", resInfoTool.Content[0].Text)
 	}
 }
+
+func TestMCPMissingRequiredStringArgs(t *testing.T) {
+	tools := getMCPToolsList()
+	cases := []struct {
+		name    string
+		args    map[string]interface{}
+		wantKey string
+	}{
+		{"rmte_read_file", map[string]interface{}{"filepath": "README.md"}, "path"},
+		{"rmte_read_file", map[string]interface{}{"path": "   "}, "path"},
+		{"rmte_write_file", map[string]interface{}{"content": "abc"}, "path"},
+		{"rmte_upload_file", map[string]interface{}{"remote_path": "a"}, "local_path"},
+		{"rmte_upload_file", map[string]interface{}{"local_path": "a"}, "remote_path"},
+		{"rmte_download_file", map[string]interface{}{"local_path": "a"}, "remote_path"},
+		{"rmte_download_file", map[string]interface{}{"remote_path": "a"}, "local_path"},
+		{"rmte_mkdir", map[string]interface{}{"dir": "sub"}, "path"},
+		{"rmte_delete_file", map[string]interface{}{"filepath": "a"}, "path"},
+		{"rmte_rename_file", map[string]interface{}{"new_path": "b"}, "old_path"},
+		{"rmte_rename_file", map[string]interface{}{"old_path": "a"}, "new_path"},
+	}
+	for _, tc := range cases {
+		params, _ := json.Marshal(map[string]interface{}{"name": tc.name, "arguments": tc.args})
+		resp := handleMCPRequest(mcpRequest{
+			JSONRPC: "2.0",
+			ID:      200,
+			Method:  "tools/call",
+			Params:  params,
+		}, nil, tools)
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("%s(%v) unexpected JSON-RPC error: %+v", tc.name, tc.args, resp)
+		}
+		tr, ok := resp.Result.(mcpToolResult)
+		if !ok || !tr.IsError || len(tr.Content) == 0 {
+			t.Fatalf("%s(%v) expected isError=true tool result, got %+v", tc.name, tc.args, resp.Result)
+		}
+		wantSub := tc.wantKey + " parameter is required"
+		if !strings.Contains(tr.Content[0].Text, wantSub) {
+			t.Fatalf("%s(%v) expected %q in text, got %q", tc.name, tc.args, wantSub, tr.Content[0].Text)
+		}
+	}
+}
