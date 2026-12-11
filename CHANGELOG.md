@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.8.1
+
+Hardening and Web IDE overhaul release. No breaking changes; existing sessions, flags, and MCP clients keep working.
+
+### Web IDE
+- Open With viewers: PDF, audio, video, markdown, HTML, hex — remembered per extension, Preview⇄Code in one tab, context menu and touch entry point.
+- Explorer: breadcrumb navigation, presence with viewer identity and a `(You)` badge, tab rename/delete sync, size refresh.
+- Connection/session: reconnect backoff, host status, chat history merge with unread badges, theme polish.
+- Admin dashboard: hardened polling, interaction robustness.
+- Mobile: safe-area insets, 360px layout, dirty-state visibility.
+
+### Data-loss guards
+- Rename refuses to overwrite an existing file (case-only rename on Windows still allowed).
+- Save detects external modification or deletion (SHA-256 base hash) and asks: Overwrite Anyway / Recreate File / Cancel.
+- Binary/non-UTF-8 files open read-only in Code view; strict UTF-8 check with explicit "Open as Text Anyway".
+- File-op timeouts, dirty protection, transfer-ID matching on errors; random transfer IDs, no wildcard hijack.
+
+### MCP & headless exec
+- MCP tools 7 → 11: added `rmte_mkdir`, `rmte_delete_file`, `rmte_rename_file`, `rmte_reset_ai_tab`.
+- Required-argument validation with clear error messages.
+- `rmte exec` multi-arg quoting fixed per host OS.
+- Windows `--bg` now actually executes (ConPTY CRLF + banner wait).
+- `rmte stop <session_id>` works from any directory; stopping a nonexistent PID errors instead of claiming success.
+
+### Relay & performance
+- Duplicate-host rejection, unique connection IDs, fail-closed admin token, cron lock guard, AI tab recovery.
+- Host-side output coalescing before E2EE encryption; relay write queue 256 → 1024. Large bursts (10k lines) over WAN relays no longer drop viewers.
+- CI runs tests on push/PR (Ubuntu + Windows); releases tag-only.
+
+### Docs
+- Agent-readable documentation: `llms.txt`, `llms-full.txt`, `AGENTS.md`; MCP page lists all 11 tools with client configs.
+
 ## v0.8.0
 
 A security release. Commands, file operations and chat are now end-to-end encrypted, password keys are derived with PBKDF2, and the relay is hardened against slow or hostile clients.

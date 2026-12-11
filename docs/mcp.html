@@ -582,7 +582,7 @@
     <a href="index.html" class="brand">
       <img src="rmte.svg" alt="RMTE Logo" width="28" height="28">
       <span>RMTE</span>
-      <span class="brand-badge">v0.8.0</span>
+      <span class="brand-badge">v0.8.1</span>
     </a>
     <div class="nav-links">
       <a href="index.html" class="nav-link">
@@ -616,7 +616,7 @@
           ⚡ 30-Second Quickstart
         </a>
         <a href="#tools" class="btn-secondary">
-          🛠️ Browse 7 MCP Tools
+          🛠️ Browse 11 MCP Tools
         </a>
         <a href="#headless" class="btn-secondary">
           💻 Headless CLI Exec
@@ -751,7 +751,7 @@
         Step 2: Configure Your AI Coding Assistant
       </h3>
       <p style="font-size:0.83rem; color:var(--text-muted); margin-bottom:12px;">
-        RMTE supports credential ingestion via environment variables (<code>RMTE_PASS</code>, <code>RMTE_ID</code>, <code>RMTE_SERVER</code>), secure key files (<code>--pass-file</code>), or direct CLI flags. For maximum process table safety, use the <code>env</code> block or <code>--pass-file</code>:
+        <code>rmte mcp</code> uses <strong>stdio transport by design</strong> (JSON-RPC 2.0 over stdin/stdout): keys are derived locally from the session password and the relay never sees them. The target host must be started with <code>--allow-exec</code>; pass <code>--sandbox</code> on the host to confine file tools to <code>--dir</code> (shell commands are not jailed). Credentials can be supplied via <code>env</code> (<code>RMTE_PASS</code>, <code>RMTE_ID</code>, <code>RMTE_SERVER</code>), <code>--pass-file</code>, or CLI flags.
       </p>
 
       <!-- Claude Desktop Config -->
@@ -835,15 +835,39 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="my-server"</cod
 }</code></pre>
         </div>
       </div>
+
+      <!-- Antigravity / Generic MCP JSON Config -->
+      <div style="margin-top:20px;">
+        <h4 style="font-size:0.92rem; font-weight:600; color:var(--text); margin-bottom:6px;">
+          Option D: Antigravity &amp; Generic Stdio MCP Client JSON
+        </h4>
+        <p style="font-size:0.83rem; color:var(--text-muted); margin-bottom:8px;">
+          Minimal copy-paste configuration using the default public relay (<code>wss://my.rmte.biz.id/ws-rmte</code>):
+        </p>
+        <div class="snippet-container">
+          <div class="snippet-header">
+            <span>MCP CLIENT CONFIG (STDIO)</span>
+            <button class="copy-btn" onclick="copySnippet(document.getElementById('code-generic').textContent, this)">Copy Config</button>
+          </div>
+          <pre><code id="code-generic">{
+  "mcpServers": {
+    "rmte": {
+      "command": "rmte",
+      "args": ["mcp", "--id=my-server", "--pass=supersecret123"]
+    }
+  }
+}</code></pre>
+        </div>
+      </div>
     </section>
 
-    <!-- 3. All 7 MCP Tools Reference -->
+    <!-- 3. All 11 MCP Tools Reference -->
     <section class="card" id="tools">
       <div class="card-header">
         <div>
-          <h2 class="card-title"><span>🛠️</span> The 7 Built-In MCP Tools</h2>
+          <h2 class="card-title"><span>🛠️</span> The 11 Built-In MCP Tools</h2>
           <p style="font-size:0.85rem; color:var(--text-muted); margin-top:4px;">
-            Full capability matrix exposed to AI agents over the Model Context Protocol (v2025-03-26 with Tool Annotations).
+            Full capability matrix exposed to AI agents over stdio JSON-RPC 2.0 (Model Context Protocol v2025-03-26 with Tool Annotations). Missing required arguments return <code>Error: &lt;key&gt; parameter is required</code>; command timeouts exit with status <code>124</code>.
           </p>
         </div>
         <span class="badge-cyan">Tool Reference</span>
@@ -857,10 +881,10 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="my-server"</cod
             <span>⚡</span>
           </div>
           <p class="tool-desc">
-            Executes a shell command on the host (POSIX PTY on Linux/macOS; native headless pipes with UTF-8 encoding on Windows). In synchronous mode (default), output is captured until completion and returned with duration and exit code. Spectators can watch live in the <code>[AI]</code> tab.
+            Executes a shell command on the host in the persistent <code>[AI]</code> tab, a fresh isolated <code>tab="new"</code>, or a detached background tab. Timeouts return exit code <code>124</code>.
           </p>
           <div class="tool-args">
-            Arguments: <code>cmd</code> (string, req), <code>background</code> (bool, opt), <code>tab_name</code> (string, opt), <code>timeout</code> (int sec, opt)
+            Arguments: <code>command</code> (string, req), <code>timeout_seconds</code> (int sec, opt), <code>background</code> (bool, opt), <code>tab_name</code> (string, opt), <code>tab</code> (<code>"new"</code>, opt)
           </div>
         </div>
 
@@ -935,16 +959,72 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="my-server"</cod
         </div>
 
         <!-- Tool 7: rmte_get_info -->
-        <div class="tool-card" style="grid-column: 1 / -1;">
+        <div class="tool-card">
           <div class="tool-name">
             <span>rmte_get_info</span>
             <span>ℹ️</span>
           </div>
           <p class="tool-desc">
-            Retrieves system diagnostics from the remote host: Operating System (Linux, Darwin, Windows), CPU architecture, hostname, current working directory, process PID, and list of active terminal tabs.
+            Retrieves system diagnostics from the remote host: OS, CPU architecture, hostname, working directory, PID, <code>allow_exec</code> status, and active terminal tabs.
           </p>
           <div class="tool-args">
-            Arguments: <em>None (zero-argument probe)</em>
+            Arguments: <em>None</em>
+          </div>
+        </div>
+
+        <!-- Tool 8: rmte_mkdir -->
+        <div class="tool-card">
+          <div class="tool-name">
+            <span>rmte_mkdir</span>
+            <span>📁</span>
+          </div>
+          <p class="tool-desc">
+            Creates a directory (including parent directories if missing) in the remote workspace. Subject to <code>--sandbox</code> when enabled on the host.
+          </p>
+          <div class="tool-args">
+            Arguments: <code>path</code> (string, req)
+          </div>
+        </div>
+
+        <!-- Tool 9: rmte_delete_file -->
+        <div class="tool-card">
+          <div class="tool-name">
+            <span>rmte_delete_file</span>
+            <span>🗑️</span>
+          </div>
+          <p class="tool-desc">
+            Deletes a file or directory (recursively) on the remote host workspace. Subject to <code>--sandbox</code> when enabled on the host.
+          </p>
+          <div class="tool-args">
+            Arguments: <code>path</code> (string, req)
+          </div>
+        </div>
+
+        <!-- Tool 10: rmte_rename_file -->
+        <div class="tool-card">
+          <div class="tool-name">
+            <span>rmte_rename_file</span>
+            <span>✏️</span>
+          </div>
+          <p class="tool-desc">
+            Renames or moves a file or directory on the remote host. Refuses to overwrite an existing destination (case-only renames on Windows allowed).
+          </p>
+          <div class="tool-args">
+            Arguments: <code>old_path</code> (string, req), <code>new_path</code> (string, req)
+          </div>
+        </div>
+
+        <!-- Tool 11: rmte_reset_ai_tab -->
+        <div class="tool-card" style="grid-column: 1 / -1;">
+          <div class="tool-name">
+            <span>rmte_reset_ai_tab</span>
+            <span>🔄</span>
+          </div>
+          <p class="tool-desc">
+            Closes and resets the shared persistent <code>[AI]</code> tab on the remote host (terminating any hung process inside it). A fresh <code>[AI]</code> tab is initialized automatically on the next <code>rmte_exec</code> call.
+          </p>
+          <div class="tool-args">
+            Arguments: <em>None</em>
           </div>
         </div>
       </div>
@@ -1042,9 +1122,9 @@ echo "Remote test status: $?"</code></pre>
       </div>
 
       <div class="faq-item">
-        <div class="faq-q"><span>🔴</span> Error: "execution not allowed by host"</div>
+        <div class="faq-q"><span>🔴</span> Error: "execution not allowed by host" / Missing arguments / Timeouts</div>
         <div class="faq-a">
-          The remote host was started without execution permissions. Restart the host session with <code>--allow-exec</code> (or <code>--enable-ai</code>). This safety mechanism prevents viewers from running arbitrary code on unvetted hosts.
+          <code>rmte mcp</code> and <code>rmte exec</code> require the host to start with <code>--allow-exec</code> (file-only MCP tools stay bounded by <code>--sandbox</code> when enabled on the host). Calling a tool without a required argument returns <code>Error: &lt;key&gt; parameter is required</code> (with <code>isError: true</code>). Commands exceeding <code>timeout_seconds</code> (default 60s) are terminated and return exit code <code>124</code>.
         </div>
       </div>
 

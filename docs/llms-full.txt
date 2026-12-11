@@ -1,0 +1,234 @@
+# RMTE Full Reference (v0.8.1)
+
+RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, headless execution tool, and Model Context Protocol (MCP) gateway using AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets.
+
+Default public relay: `wss://my.rmte.biz.id/ws-rmte`
+Website: https://rmte.biz.id
+Repository: https://github.com/milio48/rmte
+
+---
+
+## 1. Installation
+
+### Linux & macOS
+- Download to current directory: `curl -sSf https://rmte.biz.id/install.sh | sh`
+- Ephemeral run from `/tmp`: `curl -sSf https://rmte.biz.id/install.sh | sh -s run`
+- Ephemeral background daemon: `curl -sSf https://rmte.biz.id/install.sh | sh -s run -q`
+- Install to PATH (`~/.local/bin` or `/usr/local/bin`): `curl -sSf https://rmte.biz.id/install.sh | sh -s install`
+- Download and run in current directory: `curl -sSf https://rmte.biz.id/install.sh | sh -s download run`
+
+### Windows (PowerShell)
+- Download to current directory: `irm https://rmte.biz.id/install.ps1 | iex`
+- Ephemeral run: `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) run`
+- Install to PATH (`~/.local/bin`): `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) install`
+
+### Build From Source (Go 1.21+)
+```sh
+git clone https://github.com/milio48/rmte.git
+cd rmte/rmte
+go build -ldflags "-s -w" -o rmte
+```
+
+---
+
+## 2. Subcommands & Server Modes
+
+| Command / Mode | Role | Opens Port | Local Host PTY & Files | Accepts External Hosts |
+| --- | --- | --- | --- | --- |
+| `rmte serve --mode=standalone` (default) | Relay + Local Host | Yes (8048) | Yes | No |
+| `rmte serve --mode=hybrid` | Relay + Local Host | Yes (8048) | Yes | Yes |
+| `rmte serve --mode=relay` | Dedicated Relay Only | Yes (8048) | No | Yes |
+| `rmte share` (or bare `rmte`) | Outbound Host | No (Outbound WS) | Yes | — |
+| `rmte join` | Interactive CLI TUI Client | No | No | — |
+| `rmte exec` | Headless CLI Command Runner | No | No | — |
+| `rmte mcp` | Stdio JSON-RPC 2.0 MCP Server | No | No | — |
+| `rmte stop <session_id\|pid>` | Stop Background Daemon | — | — | — |
+| `rmte update` / `rmte upgrade` | Verified Self-Update | — | — | — |
+
+---
+
+## 3. CLI Flag Reference
+
+### `rmte` & `rmte share`
+Connects outbound from the host machine to a relay (defaults to `wss://my.rmte.biz.id/ws-rmte`).
+
+- `--server-relay`, `--server`: Relay WebSocket URL (default `wss://my.rmte.biz.id/ws-rmte`)
+- `--pass`, `--password`: Session password (default: auto-generated 12 chars)
+- `--pass-file`: Read password from file (checks `0600` permissions on Unix)
+- `--id`: Custom session ID (`a-z`, `0-9`, max 10 chars; restarting with same `--id` and password resumes)
+- `--dir`: Initial directory for File Explorer and terminal (default: cwd)
+- `--sandbox`, `--dir-only`: Confine File Explorer, file transfers, and MCP file tools to `--dir` (does not jail shell execution)
+- `--buffer`: Terminal scrollback ring buffer and max file transfer size in MB (default `1`)
+- `--max-chat`: Chat messages retained in host memory for late joiners (`50`, `0` disables)
+- `--web-preview`, `--preview`: Enable embedded Web Browser Preview reverse proxy (default `true` on `share`, `false` on `serve`)
+- `--preview-ports`: Fixed comma/range allowlist (e.g. `3000,5173,8000-8010`). When omitted, only ports opened explicitly by viewers are forwarded.
+- `--allow-exec`, `--enable-ai`: Allow remote execution via `rmte exec` and `rmte mcp`
+- `-q`, `--quiet`: Run detached as a background daemon; prints banner, link, and PID
+- `--insecure`, `--skip-tls-verify`: Skip TLS certificate verification (self-signed relays)
+
+### `rmte serve`
+Runs the HTTP Web UI + WebSocket relay server (binds `127.0.0.1:8048` unless `--public`).
+
+- `--mode`: `standalone` (default), `hybrid`, or `relay`
+- `--port`: Listening TCP port (default `8048`)
+- `--public`: Bind `0.0.0.0` instead of `127.0.0.1`
+- `--public-url`, `--url`: Public base URL for printed links (e.g. `https://my.rmte.biz.id`)
+- `--web-path`: HTTP path for Web UI (default `/`)
+- `--ws-path`: WebSocket endpoint (default `/ws-rmte`)
+- `--no-web`: Disable serving the Web UI
+- `--no-cli`: Reject self-declared CLI/TUI clients
+- Host flags (`standalone`/`hybrid`): `--pass`, `--pass-file`, `--id`, `--dir`, `--sandbox`, `--buffer`, `--max-chat`, `--web-preview`, `--preview-ports`, `--allow-exec`, `-q`
+- Relay hardening & admin flags:
+  - `--admin-pass`, `--password-admin`: Enable Admin Dashboard (rate-limited login)
+  - `--admin-path`, `--path-admin`: Admin Dashboard path (default `/admin`)
+  - `--max-buffer`: Max host buffer in MB and WebSocket frame ceiling (`0` = default 256 MB)
+  - `--max-sessions`: Concurrent session cap (`100`, `0` = unlimited)
+  - `--max-viewers`: Viewer connection cap per session (`50`, `0` = unlimited)
+  - `--trusted-proxies`: Trusted proxy CIDRs/IPs or `loopback`, `private`, `none` (default `loopback`)
+  - `--ws-origins`: Extra allowed browser `Origin`s
+  - `--insecure`: Skip TLS verification
+
+### `rmte join`
+- `--server-relay`, `--server`: Relay WebSocket URL
+- `--id`: Required session ID
+- `--pass`, `--password`, `--pass-file`: Session password
+- `--name`: Display name shown in presence and chat
+- `--insecure`: Skip TLS verification
+
+### `rmte exec`
+Executes one command on a host running with `--allow-exec`, streams output, and exits with the remote exit code.
+
+- `--server-relay`, `--server`: Relay WebSocket URL
+- `--id`: Required session ID
+- `--pass`, `--password`, `--pass-file`: Session password
+- `--timeout`: Execution timeout in seconds (default `60`; exits `124` on timeout)
+- `--bg`, `--background`: Start command in a dedicated background terminal tab and return immediately (uses CRLF + prompt wait for Windows ConPTY)
+- `--tab-name`, `--name-tab`: Background tab title (requires `--bg`)
+- `--name`: Client presence name (default `rmte-exec`)
+- `--insecure`: Skip TLS verification
+- `-- <command...>`: Arguments after `--` are OS-quoted cleanly on the host
+
+### `rmte mcp`
+- `--server-relay`, `--server`: Relay WebSocket URL
+- `--id`: Required session ID
+- `--pass`, `--password`, `--pass-file`: Session password
+- `--name`: Bot presence name (default `Claude-MCP`)
+- `--insecure`: Skip TLS verification
+
+### `rmte stop` & `rmte update`
+- `rmte stop <session_id|pid>`: Works from any directory (resolves per-session PID files); returns a non-zero error if the PID does not exist.
+- `rmte update`: Supports `--check` (`-c`), `--force`, `--restart` (`-r`), and `--skip-checksum-verify` (`--no-checksum`). Alias: `rmte upgrade`.
+
+---
+
+## 4. Credential Precedence & Environment Variables
+
+Precedence across `share`, `serve`, `join`, `exec`, `mcp`:
+1. CLI flag (`--pass`)
+2. Password file (`--pass-file <path>`, checks `0600` on Unix)
+3. Environment variable (`RMTE_PASS`; host prints an anti-footgun warning banner)
+4. Default random 12-character password (host modes)
+
+Environment variables:
+- `RMTE_PASS`: Session password
+- `RMTE_SERVER`: Default relay WebSocket URL
+- `RMTE_ID`: Default session ID
+- `RMTE_ADMIN_PASS`: Relay admin password (`serve`)
+- `RMTE_DNS_FALLBACK`: Set to `off` to disable fallback DNS redirection when no system resolver is configured
+
+---
+
+## 5. Web IDE Capabilities (v0.8.1)
+
+- Resizable File Explorer with clickable/editable path breadcrumbs, `..` parent traversal, filter (`Ctrl+F`), upload/download over encrypted binary channel (Tab 255), context menu, and touch menu actions.
+- **Open With Viewers**: CodeMirror text editor plus PDF, audio, video, Markdown, sandboxed HTML (without `allow-same-origin`), and Hex viewers remembered per extension, with Preview/Code switching inside the same tab.
+- **Data-Loss Guards**:
+  - Rename rejects overwriting an existing file (`EEXIST`), while still permitting case-only renames on Windows.
+  - Save tracks the `SHA-256` base hash from open/last-save and warns on external host modification (`Save Conflict`: `Overwrite Anyway` / `Cancel`) or external host deletion (`File Deleted on Host`: `Recreate File` / `Cancel`).
+  - Binary/non-UTF-8 files use strict UTF-8 decoding, open read-only with explicit `"Open as Text Anyway"` / `"Enable Editing"` opt-in, and enforce per-op timeouts and transfer-ID matching.
+- **Presence, Chat & Mobile**: Viewer identity list with `(You)` badge, synced tab renames/deletes, chat history merge with unread badge, reconnect backoff, and 360px / `safe-area-inset` mobile layout.
+- **Embedded Web Preview**: Proxies local host ports via `/p/<session>/<port>/` over an isolated multiplexed `smux v2` stream (`/ws-rmte-proxy`). Runs with `allow-same-origin` so modern web frameworks/HMR/cookies work; display notice reminds viewers not to preview untrusted apps on sensitive hosts.
+
+---
+
+## 6. MCP Stdio Reference (`rmte mcp`)
+
+- **Transport**: JSON-RPC 2.0 over **stdio** (`stdin`/`stdout`), MCP protocol `2025-03-26`.
+- **Host Requirements**: Target host must run with `--allow-exec`. Add `--sandbox` on the host to confine file tools to `--dir`.
+- **Error Behavior**:
+  - Missing/blank required string arguments return `isError: true` with `Error: <key> parameter is required`.
+  - Commands exceeding `timeout_seconds` exit with status `124`.
+  - Maximum stdio JSON-RPC message size is 25 MB; file payloads are bounded by the host's `--buffer` (default 1 MB).
+
+### Client Config Examples
+
+Claude Desktop (`claude_desktop_config.json`, recommended `env` block):
+```json
+{
+  "mcpServers": {
+    "rmte": {
+      "command": "rmte",
+      "args": ["mcp"],
+      "env": {
+        "RMTE_SERVER": "wss://my.rmte.biz.id/ws-rmte",
+        "RMTE_ID": "my-server",
+        "RMTE_PASS": "supersecret123"
+      }
+    }
+  }
+}
+```
+
+Cursor / Antigravity / generic CLI args config:
+```json
+{
+  "mcpServers": {
+    "rmte": {
+      "command": "rmte",
+      "args": ["mcp", "--id=my-server", "--pass=supersecret123"]
+    }
+  }
+}
+```
+
+### All 11 Tools & Arguments
+
+1. `rmte_exec`: Execute shell command on host.
+   - `command` (string, required)
+   - `timeout_seconds` (number, optional, default 60)
+   - `background` (boolean, optional, spawn dedicated background tab)
+   - `tab_name` (string, optional, title when `background: true`)
+   - `tab` (string, optional, `"new"` for an isolated ephemeral tab)
+2. `rmte_read_file`: Read remote file content (bounded by host `--buffer`).
+   - `path` (string, required)
+3. `rmte_write_file`: Create or overwrite remote text file.
+   - `path` (string, required)
+   - `content` (string, optional/string payload)
+4. `rmte_upload_file`: Upload local file to remote host via Tab 255 binary channel.
+   - `local_path` (string, required)
+   - `remote_path` (string, required)
+5. `rmte_download_file`: Download remote file to local machine via Tab 255 binary channel.
+   - `remote_path` (string, required)
+   - `local_path` (string, required)
+6. `rmte_list_files`: List directory contents.
+   - `path` (string, optional, defaults to `.`)
+7. `rmte_get_info`: Get host OS, arch, hostname, `work_dir`, PID, `host_instance_id`, `allow_exec`, `preview`, version, and active tabs.
+   - No arguments.
+8. `rmte_mkdir`: Create directory (with missing parents).
+   - `path` (string, required)
+9. `rmte_delete_file`: Delete file or directory recursively.
+   - `path` (string, required)
+10. `rmte_rename_file`: Rename or move file/directory (refuses overwriting existing destination; Windows case-only rename allowed).
+    - `old_path` (string, required)
+    - `new_path` (string, required)
+11. `rmte_reset_ai_tab`: Close and reset the shared `[AI]` tab on host.
+    - No arguments.
+
+---
+
+## 7. Security Model & FAQ
+
+- **Encryption & Trust Boundary**: Keys derive from session password via PBKDF2-HMAC-SHA256 (600,000 iterations, salt `"rmte-kdf-v1:" + lower(session_id)`) + HKDF into `enc`, `auth`, and `preview` subkeys. Terminal binary frames, Tab 255 file frames, and sealed JSON control envelopes (with per-sender sequence numbers and host epoch) use AES-256-GCM. However, the relay serves the Web UI (`app.js`) and proxies unencrypted Web Preview HTTP traffic (`/p/...`), so run a self-hosted relay for sensitive browser sessions or use CLI/MCP clients (`join`, `exec`, `mcp`).
+- **Relay DoS & Burst Resilience**: Pre-auth WS frames capped at 64 KB; post-auth frames capped at `2 * max-buffer + 1` MB (`--max-buffer=0` means 256 MB). Host coalesces terminal output bursts (`16ms` / `32KB`) prior to E2EE encryption, and each relay connection maintains a non-blocking `1024`-frame write queue with a 15-second write deadline.
+- **`--sandbox` Scope**: `--sandbox` restricts File Explorer, file transfers, and MCP file tools (`--dir` canonical + symlink-checked), NOT shell commands run inside `rmte exec` or interactive terminal tabs. Use Docker/VMs for full OS process isolation.
+- **Same session ID behavior**: Relay rejects a second distinct host process (`HostInstanceID`) using an active session ID, while permitting the same host or a restarted host with matching credentials to reconnect during the 120-second grace period; local per-session lock prevents duplicate daemon starts with the same ID and binary path.

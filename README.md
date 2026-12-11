@@ -1,10 +1,12 @@
-# RMTE — Remote Terminal Relay & Cloud IDE (v0.8.0)
+# RMTE — Remote Terminal Relay & Cloud IDE (v0.8.1)
 
 > "I love sshx, but my endless curiosity to build it from scratch got the best of me 🥲"
 
 RMTE is a secure, real-time, multi-user remote terminal sharing system and lightweight Cloud IDE. It is built entirely in Go with a centralized WebSocket relay architecture, securing all traffic with **AES-GCM 256-bit End-to-End Encryption (E2EE)**.
 
 It allows hosts to share terminal sessions, navigate directories using a clean absolute-path File Explorer, edit files in real-time via a multi-tab Web UI, and inspect local web servers via an embedded Mini Browser—all packed into a single binary.
+
+> 🤖 **AI / LLM Docs:** See [`docs/llms.txt`](docs/llms.txt) (concise index), [`docs/llms-full.txt`](docs/llms-full.txt) (full reference), or [`AGENTS.md`](AGENTS.md) (coding-agent repo guide).
 
 ---
 
@@ -24,7 +26,7 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
 
 * **AI Agent Gateway & Model Context Protocol (MCP) (`🤖`):**
   * Direct zero-dependency **Model Context Protocol (MCP)** integration over stdio (`rmte mcp`) enabling local AI coding agents (Claude Desktop, Cursor, Claude Code, Antigravity) to work directly inside remote locked-down hosts/containers.
-  * 7 powerful AI tools built-in: `rmte_exec` (synchronous execution in persistent isolated `[AI]` tab or dedicated background tabs), `rmte_read_file`, `rmte_write_file`, `rmte_upload_file`, `rmte_download_file`, `rmte_list_files`, `rmte_get_info`.
+  * 11 built-in MCP tools: `rmte_exec`, `rmte_read_file`, `rmte_write_file`, `rmte_upload_file`, `rmte_download_file`, `rmte_list_files`, `rmte_get_info`, `rmte_mkdir`, `rmte_delete_file`, `rmte_rename_file`, and `rmte_reset_ai_tab`.
   * **Headless CLI Execution (`rmte exec`)**: Execute remote commands from local shell scripts and receive exact exit codes and clean stdout/stderr over E2EE.
   * **Read-Only Human Spectator Protection**: Live visual feedback of AI commands in the Web IDE without allowing human spectators to disrupt the AI's PTY.
 * **Embedded Web Browser Preview (`🌐`):**
@@ -42,8 +44,9 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
 * **Modern Web Redesign:** A sleek, split-viewport interface using OKLCH atmospheric themes, Space Grotesk/Inter/JetBrains Mono typography, and portable CSS design tokens (`tokens.css`).
 * **Split-Workspace Cloud IDE:** Toggle the folder icon `📁` in the browser tab bar to open a split-view workspace:
   * **Left Panel**: Advanced File Explorer with resizable drag handle (persisted across reloads).
-  * **Right Panel**: Tabbed text editor powered by **CodeMirror** (syntax highlighting, line numbers, unsaved indicators `●`, direct `Ctrl + S` saving).
-  * **Bottom Panel**: Interactive, multi-tab terminal shells (`+ Terminal`).
+  * **Right Panel**: Tabbed text editor powered by **CodeMirror** (syntax highlighting, line numbers, unsaved indicators `●`, direct `Ctrl + S` saving) plus **Open With viewers** (PDF, audio, video, Markdown, sandboxed HTML, Hex) with Preview⇄Code switching.
+  * **Data-Loss Guards**: Rename refuses overwriting an existing file (`EEXIST`, case-only Windows renames allowed); Save checks the `SHA-256` base hash and prompts on external modification or deletion (`Overwrite Anyway` / `Recreate File` / `Cancel`); strict UTF-8 / binary read-only protection.
+  * **Bottom Panel**: Interactive, multi-tab terminal shells (`+ Terminal`), mobile 360px & safe-area layout polish.
 * **Modern File Explorer & Manager:**
   * **Absolute PWD & Segment Breadcrumbs**: Displays the full host working directory with clickable path segments and a quick edit button (`✏️` or double-click) to type any path directly.
   * **Drag & Drop Upload & One-Click Download**: Drag files from your computer into the Explorer to upload; click the `⬇` icon to download host files locally.
@@ -54,7 +57,7 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
   * Every session lifecycle event (host startup, client connects/disconnects, terminal tabs, and file reads/writes/creations/deletions) is securely logged to `rmte-<session_id>.log` on the host machine.
   * Real-time streaming to the UI with a live unread badge and instant `📥 Export` to download the log.
 * **Unified Sidebar & Real-Time Chat Bridge:**
-  * Dedicated multi-tab sidebar for `👥 Users` presence, `💬 Chat` (live encrypted bridge between Web and CLI clients), and `📜 Activity Log`.
+  * Dedicated multi-tab sidebar for `👥 Users` presence (viewer identities with a `(You)` badge), `💬 Chat` (live encrypted bridge with history merge and unread badges), and `📜 Activity Log`.
 * **Share Session Dialog (`🔗`):** Convenient modal to copy browser links or CLI join commands with one click.
 * **Dynamic Max Buffer & Relay Adaptive Clamping:**
   * Set customizable memory limits via CLI (e.g. `--buffer=5` for 5MB limits) to configure both the terminal ring buffer and the maximum allowed file sizes.
@@ -231,7 +234,7 @@ Or with custom credentials:
 ```
 Output:
 ```
-RMTE v0.8.0 — Mode: standalone
+RMTE v0.8.1 — Mode: standalone
 ────────────────────────────────────────────────
 Bind:             127.0.0.1:8048
 Rmte Port:        8048
@@ -371,16 +374,20 @@ Add a new stdio MCP server:
 - Name: `rmte`
 - Command: `rmte mcp --server-relay=wss://my.rmte.biz.id/ws-rmte --id=<session_id> --pass=<password>`
 
-**Available MCP Tools:**
-* `rmte_exec`: Run shell commands in the persistent `[AI]` tab or in dedicated background tabs.
+**Available MCP Tools (11):**
+* `rmte_exec`: Run shell commands in the persistent `[AI]` tab, an isolated `tab="new"`, or a dedicated background tab (timeouts exit `124`).
 * `rmte_read_file`: Read UTF-8 text from remote host files.
 * `rmte_write_file`: Write or overwrite text files on the remote host.
 * `rmte_upload_file`: Upload local files from your machine to the remote host.
 * `rmte_download_file`: Download remote files to your local machine.
 * `rmte_list_files`: List directory contents on the remote host.
-* `rmte_get_info`: Inspect remote host environment metadata (OS, architecture, hostname, working directory, PID, active tabs).
+* `rmte_get_info`: Inspect remote host environment metadata (OS, architecture, hostname, working directory, PID, `allow_exec`, active tabs).
+* `rmte_mkdir`: Create a directory (including missing parents) in the remote workspace.
+* `rmte_delete_file`: Delete a file or directory (recursively) in the remote workspace.
+* `rmte_rename_file`: Rename or move a file or directory (refuses overwrite).
+* `rmte_reset_ai_tab`: Reset the shared `[AI]` tab on the host.
 
-> 📖 **Complete Documentation & Config Generator:** For a deep dive into security sandboxing, persistent vs background AI tabs, and interactive configuration generation for Claude Desktop and Cursor, see the **[RMTE AI & MCP Guide](https://rmte.biz.id/mcp.html)** (or [`docs/mcp.html`](docs/mcp.html)).
+> 📖 **Complete Documentation & Config Generator:** For transport details, copy-paste configs, and interactive generation, see the **[RMTE AI & MCP Guide](https://rmte.biz.id/mcp.html)** ([`docs/mcp.html`](docs/mcp.html)) or plain-text agent docs in [`docs/llms.txt`](docs/llms.txt) / [`docs/llms-full.txt`](docs/llms-full.txt).
 
 ### 🛡️ Relay Admin Dashboard
 Self-hosting your own relay server (`standalone`, `hybrid`, or `relay`)? You can enable the real-time web administration dashboard by specifying `--admin-pass`:

@@ -1,0 +1,46 @@
+# RMTE (v0.8.1)
+
+> Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets.
+
+RMTE connects a host machine to browsers, CLI TUI clients, headless automation (`rmte exec`), and local AI agents (`rmte mcp`) through a central WebSocket relay without opening inbound ports on the host. Terminal I/O, files, and control messages are encrypted with keys derived locally via PBKDF2-HMAC-SHA256 + HKDF; the relay only routes ciphertext and never sees session passwords.
+
+## Install
+
+- Linux / macOS: `curl -sSf https://rmte.biz.id/install.sh | sh -s install` (or `| sh -s run` for ephemeral run)
+- Windows (PowerShell): `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) install`
+- Releases: https://github.com/milio48/rmte/releases
+- From source (Go 1.21+): `git clone https://github.com/milio48/rmte.git && cd rmte/rmte && go build -ldflags "-s -w" -o rmte`
+
+## Modes & Subcommands
+
+- `rmte` / `rmte share`: Outbound host session connecting to `wss://my.rmte.biz.id/ws-rmte` (or `--server-relay=...`).
+- `rmte serve --mode=standalone|hybrid|relay`: Run relay server (`standalone` = relay + local host only; `hybrid` = relay + local host + external hosts; `relay` = relay router only).
+- `rmte join`: Interactive CLI/TUI viewer.
+- `rmte exec -- <cmd>`: Headless remote command execution over E2EE with exit code propagation (`--bg` runs detached in a named tab; timeouts exit `124`).
+- `rmte mcp`: Stdio JSON-RPC 2.0 MCP server for local AI coding agents.
+- `rmte stop <session_id|pid>`: Stop a background daemon started with `-q`.
+- `rmte update`: Self-update binary from GitHub releases (`checksums.txt` SHA-256 verified fail-closed).
+
+## MCP Server (`rmte mcp`, stdio, 11 tools)
+
+Requires `--allow-exec` on the target host. Transport is stdio JSON-RPC 2.0 (`protocolVersion: 2025-03-26`).
+
+- `rmte_exec` (`command` req, `timeout_seconds`, `background`, `tab_name`, `tab`)
+- `rmte_read_file` (`path` req)
+- `rmte_write_file` (`path` req, `content` req)
+- `rmte_upload_file` (`local_path` req, `remote_path` req)
+- `rmte_download_file` (`remote_path` req, `local_path` req)
+- `rmte_list_files` (`path` opt, defaults to `.`)
+- `rmte_get_info` (no args)
+- `rmte_mkdir` (`path` req)
+- `rmte_delete_file` (`path` req)
+- `rmte_rename_file` (`old_path` req, `new_path` req)
+- `rmte_reset_ai_tab` (no args)
+
+## Links
+
+- Full plain-text documentation: https://rmte.biz.id/llms-full.txt
+- AI & MCP guide (interactive config builder): https://rmte.biz.id/mcp.html
+- Website & CLI command builder: https://rmte.biz.id/
+- Repository README: https://github.com/milio48/rmte/blob/main/README.md
+- Security policy & threat model: https://github.com/milio48/rmte/blob/main/SECURITY.md

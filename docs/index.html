@@ -1344,7 +1344,7 @@
     <a href="#" class="brand">
       <img src="rmte.svg" alt="RMTE Logo" width="28" height="28">
       <span>RMTE</span>
-      <span class="brand-badge">v0.8.0</span>
+      <span class="brand-badge">v0.8.1</span>
     </a>
     <div class="nav-links">
       <a href="mcp.html" class="nav-link" style="color: var(--accent-purple); font-weight: 600;">
@@ -1362,13 +1362,13 @@
   <main>
     <section class="hero">
       <div class="hero-tag">
-        ✨ v0.8.0 Released • End-to-End Encrypted Commands, Salted Key Derivation &amp; Relay Hardening
+        ✨ v0.8.1 Released • Web IDE Overhaul, Data-Loss Guards &amp; MCP 11 Tools
       </div>
       <h1>Remote Terminal Relay & Cloud IDE</h1>
       <p>
         Zero-config, real-time, multi-user remote terminal sharing and lightweight Cloud IDE with AES-GCM 256-bit
-        End-to-End Encryption (E2EE), resizable File Explorer, CodeMirror editor, and embedded browser preview in a
-        single binary.
+        End-to-End Encryption (E2EE), resizable File Explorer with Open With viewers, data-loss save/rename guards,
+        CodeMirror editor, and embedded browser preview in a single binary.
       </p>
       <div class="cta-group">
         <a href="#builder" class="btn-primary">
@@ -1681,8 +1681,7 @@
             </div>
             <div class="node-subcard">
               <div class="node-subcard-title">🌐 Web Browser (Web IDE)</div>
-              <p>Zero-install workspace via browser URL (<code>#id,pass</code>). WebCrypto API decrypts data directly
-                inside browser memory.</p>
+              <p>Zero-install workspace via browser URL (<code>#pass=...</code>): breadcrumb navigation, Open With viewers (PDF/audio/video/markdown/HTML/hex), SHA-256 save-conflict dialogs, rename-overwrite refusal, and mobile 360px polish.</p>
             </div>
             <div class="node-subcard" style="margin-top: 6px;">
               <div class="node-subcard-title">💻 Terminal Client (TUI)</div>
@@ -1719,8 +1718,7 @@
             <span class="pillar-icon">👥</span>
             <div class="pillar-content">
               <h5>Seamless Multi-Client Collaboration</h5>
-              <p>Invite teammates to view or edit via browser URL or native terminal CLI. Includes real-time typing
-                synchronization and terminal resize negotiation.</p>
+              <p>Invite teammates via browser URL or <code>rmte join</code> CLI. Includes live <code>(You)</code> presence badges, synced tab rename/delete, chat history merge with unread badges, and terminal resize negotiation.</p>
             </div>
           </div>
         </div>
@@ -2058,7 +2056,7 @@
               </div>
               <code>rmte mcp --id="mysession" --pass="secret123"</code>
             </div>
-            <p>Stdio JSON-RPC MCP server connecting Claude Desktop, Cursor, or Antigravity to remote workspaces. Exposes 7 tools: <code>rmte_exec</code>, file read/write, uploads/downloads, and info.</p>
+            <p>Stdio JSON-RPC MCP server connecting Claude Desktop, Cursor, or Antigravity to remote workspaces. Exposes 11 tools: <code>rmte_exec</code>, <code>rmte_read_file</code>, <code>rmte_write_file</code>, <code>rmte_upload_file</code>, <code>rmte_download_file</code>, <code>rmte_list_files</code>, <code>rmte_get_info</code>, <code>rmte_mkdir</code>, <code>rmte_delete_file</code>, <code>rmte_rename_file</code>, and <code>rmte_reset_ai_tab</code>.</p>
           </div>
         </div>
       </div>
@@ -2595,7 +2593,7 @@
     <p>
       RMTE is an open-source project licensed under MIT. Custom domain: <a href="https://rmte.biz.id">rmte.biz.id</a>
       <br>
-      Explore the source code on <a href="https://github.com/milio48/rmte" target="_blank" rel="noopener">GitHub</a>.
+      Explore the source code on <a href="https://github.com/milio48/rmte" target="_blank" rel="noopener">GitHub</a> · AI/Agent docs: <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a>.
     </p>
   </footer>
 
