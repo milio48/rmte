@@ -23,6 +23,10 @@ let uploadQueue = [], uploadActive = false, fileOpBusy = false;
 let fileOpTimer = null, fileOpKind = null, fileOpLabel = '';
 const FILE_OP_TIMEOUT_MS = 30000;
 let pingTimer = null;
+const MAX_LOG_DOM_ITEMS = 500;
+const MAX_CTL_SEEN_STREAMS = 128;
+const DIR_REQ_TIMEOUT_MS = 15000;
+let activeDirRequest = null, dirRequestSeq = 0, dirLoadingTimer = null;
 const DATA_CH = 255;
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'avif']);
@@ -1201,7 +1205,13 @@ async function openCtl(outer){
     if(!inner||typeof inner.s!=='string'||!(inner.n>0)||!inner.m)throw new Error('malformed envelope');
     const last=ctl.seen.get(inner.s)||0;
     if(inner.n<=last)throw new Error('replayed control message');
+    ctl.seen.delete(inner.s);
     ctl.seen.set(inner.s,inner.n);
+    while(ctl.seen.size>MAX_CTL_SEEN_STREAMS){
+        const oldestKey=ctl.seen.keys().next().value;
+        if(oldestKey===undefined)break;
+        ctl.seen.delete(oldestKey);
+    }
     if(ctl.epoch!==inner.s){
         ctl.epoch=inner.s;
         const q=ctl.queue;ctl.queue=[];q.forEach(sendJson);
@@ -1437,7 +1447,19 @@ async function onJson(msg) {
         case'event_log':appendActivityLog(msg.event);break;
         case'events_history':renderActivityHistory(msg.events);break;
         // File Manager
-        case'dir_data':renderFileList(msg.path,msg.files);break;
+        case'dir_data':{
+            const incomingNorm=normalizeDisplayPath(msg.path||'/');
+            if(activeDirRequest){
+                const expected=activeDirRequest.normPath;
+                if(expected!=='./' && expected!=='.' && incomingNorm.toLowerCase()!==expected.toLowerCase()){
+                    _log.warn('Ignoring stale dir_data',{incoming:incomingNorm,expected});
+                    break;
+                }
+                clearDirLoadingState();
+            }
+            renderFileList(msg.path,msg.files);
+            break;
+        }
         case'read_file_start':
             if(msg.transfer_id&&currentTransferId&&msg.transfer_id!==currentTransferId)break;
             _log.info('Waiting Tab255',{path:msg.path});
@@ -1474,17 +1496,26 @@ async function onJson(msg) {
             fileOpDone();
             break;
         }
-        case'file_created':case'dir_created':requestDir(currentFilePath);finishUpload();break;
+        case'file_created':case'dir_created':
+            requestDir(currentFilePath);
+            if(uploadActive) finishUpload();
+            else if(fileOpKind==='fs') fileOpDone();
+            break;
         case'file_renamed':
             if(msg.old_path&&msg.new_path)retargetEditorTabPath(msg.old_path,msg.new_path);
             requestDir(currentFilePath);
+            if(fileOpKind==='fs') fileOpDone();
             break;
         case'file_deleted':
             if(msg.path)closeDeletedEditorTabs(msg.path);
             requestDir(currentFilePath);
+            if(fileOpKind==='fs') fileOpDone();
             break;
         case'fm_error':{
             _log.err('FM: '+msg.message);
+            if(!msg.transfer_id && activeDirRequest && fileOpKind !== 'fs' && currentTransferId === 0){
+                clearDirLoadingState(msg.message);
+            }
             const matchesCurrentTransfer = msg.transfer_id
                 ? (msg.transfer_id === currentTransferId)
                 : (currentTransferId === 0);
@@ -2858,7 +2889,32 @@ function closeAllDrawers(){
         if(b) b.classList.toggle('active', fileManagerOpen);
     }
 }
-function requestDir(p){currentFilePath=p;sendJson({type:'control',action:'req_dir',path:p});}
+function clearDirLoadingState(errMsg){
+    if(dirLoadingTimer){ clearTimeout(dirLoadingTimer); dirLoadingTimer=null; }
+    activeDirRequest=null;
+    const list=document.getElementById('fe-list');
+    if(list) list.classList.remove('fe-loading');
+    if(errMsg && list && list.children.length === 0){
+        list.innerHTML=`<div class="fe-empty">${esc(errMsg)}</div>`;
+    }
+}
+
+function requestDir(p){
+    const rawPath = p || currentFilePath || './';
+    const normPath = (rawPath === './' || rawPath === '.') ? rawPath : normalizeDisplayPath(rawPath);
+    currentFilePath = normPath;
+    if(dirLoadingTimer){ clearTimeout(dirLoadingTimer); dirLoadingTimer=null; }
+    const seq = ++dirRequestSeq;
+    activeDirRequest = { seq, requestedPath: rawPath, normPath };
+    const list = document.getElementById('fe-list');
+    if(list) list.classList.add('fe-loading');
+    dirLoadingTimer = setTimeout(() => {
+        if(!activeDirRequest || activeDirRequest.seq !== seq) return;
+        clearDirLoadingState('Directory listing timed out');
+        showToast('Directory listing timed out');
+    }, DIR_REQ_TIMEOUT_MS);
+    sendJson({type:'control',action:'req_dir',path:rawPath});
+}
 
 function retargetEditorTabPath(oldPath, newPath){
     const normOld = normalizeDisplayPath(oldPath);
@@ -3174,6 +3230,18 @@ function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
         aDiv.appendChild(renBtn);aDiv.appendChild(delBtn);aDiv.appendChild(moreBtn);
         item.appendChild(aDiv);
     }
+    item.tabIndex=0;
+    item.onkeydown=e=>{
+        if(e.target!==item)return;
+        if(e.key==='Enter'||e.key===' '){
+            e.preventDefault();
+            onclick();
+        } else if(e.key==='F10'&&e.shiftKey){
+            e.preventDefault();
+            const r=item.getBoundingClientRect?item.getBoundingClientRect():{left:120,bottom:120};
+            openExplorerContextMenu(r.left+20, r.bottom, {path:fullPath,name,isDir,isParent});
+        }
+    };
     item.oncontextmenu=e=>{
         e.preventDefault();
         e.stopPropagation();
@@ -3261,7 +3329,14 @@ function showInlineInput(type){
     const icon=document.createElement('span');icon.className='inline-icon';icon.innerHTML=type==='dir'?svgIcon('folder', { size: 14 }):svgIcon('langText', { size: 14 });
     const inp=document.createElement('input');inp.placeholder=type==='dir'?'Folder name...':'File name...';
     inp.onkeydown=e=>{
-        if(e.key==='Enter'){const n=inp.value.trim();if(!n)return;const p=(currentFilePath.endsWith('/')?currentFilePath:currentFilePath+'/')+n;sendJson({type:'control',action:type==='dir'?'create_dir':'create_file',path:p});hideInlineInput();}
+        if(e.key==='Enter'){
+            const n=inp.value.trim();
+            if(!n)return;
+            const p=(currentFilePath.endsWith('/')?currentFilePath:currentFilePath+'/')+n;
+            if(!beginFileOp('fs', p))return;
+            sendJson({type:'control',action:type==='dir'?'create_dir':'create_file',path:p});
+            hideInlineInput();
+        }
         if(e.key==='Escape')hideInlineInput();
     };
     el.appendChild(icon);el.appendChild(inp);inp.focus();
@@ -3274,7 +3349,16 @@ function startInlineRename(item,nameEl,fullPath,oldName){
     nameEl.style.display='none';
     const inp=document.createElement('input');inp.className='fe-rename-input';inp.value=oldName;
     inp.onkeydown=e=>{
-        if(e.key==='Enter'){const n=inp.value.trim();if(n&&n!==oldName){const dir=fullPath.replace(/\\/g,'/').replace(/\/[^/]+$/,'');sendJson({type:'control',action:'rename_file',old_path:fullPath,new_path:dir+'/'+n});}endRename();}
+        if(e.key==='Enter'){
+            const n=inp.value.trim();
+            if(n&&n!==oldName){
+                const dir=fullPath.replace(/\\/g,'/').replace(/\/[^/]+$/,'');
+                if(beginFileOp('fs', fullPath)){
+                    sendJson({type:'control',action:'rename_file',old_path:fullPath,new_path:dir+'/'+n});
+                }
+            }
+            endRename();
+        }
         if(e.key==='Escape')endRename();
     };
     inp.onblur=()=>endRename();
@@ -3289,7 +3373,13 @@ function startInlineDelete(item,path,name,isDir){
     const c=document.createElement('div');c.className='fe-confirm';
     c.innerHTML=`<span>Delete?</span>`;
     const yes=document.createElement('button');yes.className='fc-yes';yes.innerText='Yes';
-    yes.onclick=e=>{e.stopPropagation();sendJson({type:'control',action:'delete_file',path});};
+    yes.onclick=e=>{
+        e.stopPropagation();
+        if(!beginFileOp('fs', path))return;
+        sendJson({type:'control',action:'delete_file',path});
+        c.remove();
+        if(acts)acts.style.display='';
+    };
     const no=document.createElement('button');no.className='fc-no';no.innerText='No';
     no.onclick=e=>{e.stopPropagation();c.remove();if(acts)acts.style.display='';};
     c.appendChild(yes);c.appendChild(no);
@@ -3308,24 +3398,27 @@ function showToast(msg){
 async function handleFileUpload(e){
     const files=Array.from(e.target.files||[]);
     e.target.value='';
-    enqueueUploads(files);
+    enqueueUploads(files, currentFilePath);
 }
 
-function enqueueUploads(files){
-    for(const f of files||[])uploadQueue.push(f);
+function enqueueUploads(files, targetDir){
+    const destDir = normalizeDisplayPath(targetDir || currentFilePath);
+    for(const f of files||[])uploadQueue.push({ file: f, destDir });
     processUploadQueue();
 }
 
 function processUploadQueue(){
     if(uploadActive)return;
-    const f=uploadQueue.shift();
-    if(!f)return;
-    if(!tryAcquireFileOp()){uploadQueue.unshift(f);return;}
+    const entry=uploadQueue.shift();
+    if(!entry)return;
+    if(!tryAcquireFileOp()){uploadQueue.unshift(entry);return;}
     uploadActive=true;
-    uploadSingleFile(f);
+    uploadSingleFile(entry);
 }
 
-function uploadSingleFile(f){
+function uploadSingleFile(entry){
+    const f = (entry && entry.file) ? entry.file : entry;
+    const destDir = normalizeDisplayPath((entry && entry.destDir) || currentFilePath);
     const r=new FileReader();
     r.onerror=()=>{failFileOp(`failed to read ${f.name}`);};
     r.onload=()=>{
@@ -3336,7 +3429,7 @@ function uploadSingleFile(f){
         armFileOpTimer('upload', f.name);
         pendingFileBytes=new Uint8Array(r.result);
         currentTransferId=newTransferId();
-        const p=(currentFilePath.endsWith('/')?currentFilePath:currentFilePath+'/')+f.name;
+        const p=(destDir.endsWith('/')?destDir:destDir+'/')+f.name;
         pendingEditorPath=p;
         showToast(`Uploading ${f.name}...`);
         sendJson({type:'control',action:'prepare_upload',path:p,transfer_id:currentTransferId});
@@ -3353,9 +3446,13 @@ function initDragAndDrop(){
     fe.addEventListener('drop',e=>{
         const files=e.dataTransfer?.files;
         if(files&&files.length){
-            enqueueUploads(Array.from(files));
+            enqueueUploads(Array.from(files), currentFilePath);
         }
     });
+}
+
+function shellQuotePosix(val){
+    return "'" + String(val == null ? '' : val).replace(/'/g, "'\\''") + "'";
 }
 
 function toggleShareModal(show){
@@ -3379,7 +3476,11 @@ function toggleShareModal(show){
         const linkInp=document.getElementById('share-link-input');
         if(linkInp)linkInp.value=webLink;
 
-        const cliCmd=`rmte join --server-relay="${serverVal}" --id="${sid}" --pass="${pass||'<your-password>'}"`;
+        const qServer=shellQuotePosix(serverVal);
+        const qSid=shellQuotePosix(sid);
+        const qPass=shellQuotePosix(pass||'<your-password>');
+
+        const cliCmd=`rmte join --server-relay=${qServer} --id=${qSid} --pass=${qPass}`;
         const cliInp=document.getElementById('share-cli-input');
         if(cliInp)cliInp.value=cliCmd;
 
@@ -3390,7 +3491,7 @@ function toggleShareModal(show){
         const mcpInp = document.getElementById('share-mcp-input');
         if(mcpInp) mcpInp.value = JSON.stringify(mcpObj);
 
-        const execCmd = `rmte exec --server-relay="${serverVal}" --id="${sid}" --pass="${pass||'<your-password>'}" -- "<command>"`;
+        const execCmd = `rmte exec --server-relay=${qServer} --id=${qSid} --pass=${qPass} -- '<command>'`;
         const execInp = document.getElementById('share-exec-input');
         if(execInp) execInp.value = execCmd;
     }
@@ -3463,24 +3564,69 @@ function toggleHelpModal(){
 }
 
 // ===== CONFIRM MODAL =====
-let confirmResolver=null;
-function uiConfirm(message,opts){
-    opts=opts||{};
-    const modal=document.getElementById('confirm-modal');
-    if(!modal)return Promise.resolve(window.confirm(message));
+let confirmQueue=[], confirmActive=null, confirmReturnFocus=null;
+function handleConfirmTrap(e){
+    if(!confirmActive || e.key !== 'Tab') return;
+    const modal = document.getElementById('confirm-modal');
+    if(!modal) return;
+    const focusables = [document.getElementById('confirm-cancel'), document.getElementById('confirm-ok')].filter(Boolean);
+    if(focusables.length === 0) return;
+    const idx = focusables.indexOf(document.activeElement);
+    e.preventDefault();
+    if(e.shiftKey){
+        const prev = idx <= 0 ? focusables[focusables.length - 1] : focusables[idx - 1];
+        prev.focus();
+    } else {
+        const next = idx < 0 || idx >= focusables.length - 1 ? focusables[0] : focusables[idx + 1];
+        next.focus();
+    }
+}
+function pumpConfirmQueue(){
+    if(confirmActive || confirmQueue.length === 0) return;
+    const next = confirmQueue.shift();
+    const modal = document.getElementById('confirm-modal');
+    if(!modal){
+        next.resolve(window.confirm(next.message));
+        pumpConfirmQueue();
+        return;
+    }
+    confirmActive = next;
+    confirmReturnFocus = document.activeElement || null;
+    const opts = next.opts || {};
     document.getElementById('confirm-title').textContent=opts.title||'Confirm';
-    document.getElementById('confirm-message').textContent=message;
+    document.getElementById('confirm-message').textContent=next.message;
     const ok=document.getElementById('confirm-ok'),cancel=document.getElementById('confirm-cancel');
     ok.textContent=opts.okText||'Confirm';
     cancel.textContent=opts.cancelText||'Cancel';
     ok.classList.toggle('danger',!!opts.danger);
     modal.style.display='flex';
-    return new Promise(resolve=>{confirmResolver=resolve;});
+    modal.addEventListener('keydown', handleConfirmTrap);
+    const focusTarget = opts.danger ? cancel : ok;
+    if(focusTarget && focusTarget.focus) focusTarget.focus();
+}
+function uiConfirm(message,opts){
+    const modal=document.getElementById('confirm-modal');
+    if(!modal)return Promise.resolve(window.confirm(message));
+    return new Promise(resolve=>{
+        confirmQueue.push({ message, opts: opts||{}, resolve });
+        pumpConfirmQueue();
+    });
 }
 function closeConfirm(result){
     const modal=document.getElementById('confirm-modal');
-    if(modal)modal.style.display='none';
-    if(confirmResolver){const r=confirmResolver;confirmResolver=null;r(result);}
+    if(modal){
+        modal.style.display='none';
+        modal.removeEventListener('keydown', handleConfirmTrap);
+    }
+    const prevFocus = confirmReturnFocus;
+    confirmReturnFocus = null;
+    const cur = confirmActive;
+    confirmActive = null;
+    if(prevFocus && prevFocus.focus && prevFocus !== document.body){
+        try { prevFocus.focus(); } catch(e){}
+    }
+    if(cur) cur.resolve(result);
+    pumpConfirmQueue();
 }
 
 // ===== PRESENCE + CHAT =====
@@ -3616,6 +3762,11 @@ function appendChat(sender,msg,time,opts){
         c.insertBefore(el, o.beforeEl);
     } else {
         c.appendChild(el);
+        while(c.children.length > MAX_LOG_DOM_ITEMS){
+            const first = c.children[0];
+            if(!first) break;
+            first.remove();
+        }
         c.scrollTop=c.scrollHeight;
     }
 
@@ -3819,9 +3970,17 @@ function createActivityItem(evt){
 function appendActivityLog(evt){
     if(!evt) return;
     eventsLog.push(evt);
+    if(eventsLog.length > MAX_LOG_DOM_ITEMS){
+        eventsLog.splice(0, eventsLog.length - MAX_LOG_DOM_ITEMS);
+    }
     const list = document.getElementById('activity-list');
     if(list){
         list.appendChild(createActivityItem(evt));
+        while(list.children.length > MAX_LOG_DOM_ITEMS){
+            const first = list.children[0];
+            if(!first) break;
+            first.remove();
+        }
         list.scrollTop = list.scrollHeight;
     }
 
@@ -3844,7 +4003,7 @@ function appendActivityLog(evt){
 }
 
 function renderActivityHistory(events){
-    eventsLog = events || [];
+    eventsLog = (events || []).slice(-MAX_LOG_DOM_ITEMS);
     const list = document.getElementById('activity-list');
     if(!list) return;
     list.innerHTML = '';
@@ -4044,8 +4203,68 @@ window.addEventListener('resize', () => {
         refitActive();
     }, 100);
 });
+function isNonWorkbenchInputFocused(){
+    const el = document.activeElement;
+    if(!el) return false;
+    if(el.closest && (el.closest('.CodeMirror') || el.closest('.xterm'))) return false;
+    if(el.classList && (el.classList.contains('editor-textarea') || el.classList.contains('xterm-helper-textarea'))) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
+}
+
 window.addEventListener('DOMContentLoaded',async()=>{
     applyTheme(getSavedTheme());
+    // Register global shortcuts, click dismissers, and resizers immediately so config/URL fetches never gate them.
+    document.addEventListener('keydown', e => {
+        if(e.key === 'Escape'){
+            const jm = document.getElementById('join-modal');
+            if(jm && jm.style.display !== 'none') closeJoinModal();
+            const cf = document.getElementById('confirm-modal');
+            if(cf && cf.style.display !== 'none') closeConfirm(false);
+            const hm = document.getElementById('help-modal');
+            if(hm && hm.style.display !== 'none') toggleHelpModal();
+            const sm = document.getElementById('share-modal');
+            if(sm && sm.style.display !== 'none') toggleShareModal(false);
+            const sp = document.getElementById('syntax-picker-popover');
+            if(sp && sp.style.display !== 'none') sp.style.display = 'none';
+            return;
+        }
+        if(isNonWorkbenchInputFocused()) return;
+        if((e.ctrlKey || e.metaKey) && e.key === 's'){
+            e.preventDefault();
+            if(activeEditorTab && editorTabs[activeEditorTab]){
+                saveEditor(activeEditorTab, editorTabs[activeEditorTab].path);
+            }
+        }
+        if((e.ctrlKey || e.metaKey) && (e.key === '`' || e.key === '~')){
+            e.preventDefault();
+            toggleTerminalPanel();
+        }
+        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b'){
+            e.preventDefault();
+            toggleFileManager();
+        }
+        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f'){
+            const fi = document.getElementById('fe-filter');
+            if(fi && fileManagerOpen){
+                e.preventDefault();
+                fi.focus();
+                fi.select();
+            }
+        }
+        if(e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')){
+            const hasModal = Array.from(document.querySelectorAll('.modal-overlay')).some(m => getComputedStyle(m).display !== 'none');
+            if(hasModal) return;
+
+            e.preventDefault();
+            if(e.key === 'ArrowUp'){
+                focusEditorPane();
+            } else {
+                focusTerminalPane();
+            }
+        }
+    });
+
     // URL params take priority (sharable link: ?server=...&session=...)
     const params=new URLSearchParams(window.location.search);
     const paramServer=params.get('server');
@@ -4114,89 +4333,6 @@ window.addEventListener('DOMContentLoaded',async()=>{
         }
     }
 
-    // Load relay config once: used for the WS URL fallback and the version badge.
-    let wsPath='/ws-rmte';
-    try{
-        const r=await fetch('config.json',{cache:'no-store'});
-        if(r.ok){
-            const c=await r.json();
-            if(c.ws_path)wsPath=c.ws_path;
-            if(c.version){const b=document.getElementById('brand-version');if(b)b.innerText=c.version.startsWith('v')?c.version:(c.version==='dev'?'dev':'v'+c.version);}
-        }
-    }catch(e){}
-
-    // Fallback: derive WS URL from the page origin + relay config (ws_path)
-    if(!document.getElementById('server').value){
-        document.getElementById('server').value=(location.protocol==='https:'?'wss://':'ws://')+location.host+wsPath;
-    }
-
-    // Focus password field if server+session already filled but password is empty
-    if(document.getElementById('server').value&&document.getElementById('sessionId').value&&!document.getElementById('password').value){
-        document.getElementById('password').focus();
-    }
-
-    const ready=document.getElementById('server').value&&document.getElementById('sessionId').value&&document.getElementById('password').value;
-    if(ready&&fromHashLink){
-        // One-click link: join immediately if we know the user's name, otherwise ask once.
-        if(document.getElementById('username').value.trim())connect();
-        else showJoinModal();
-    } else if(ready&&shouldAutoconnect){
-        // Only autoconnect if this specific session has autoconnect flag set!
-        connect();
-    }
-
-    document.addEventListener('keydown', e => {
-        if((e.ctrlKey || e.metaKey) && e.key === 's'){
-            e.preventDefault();
-            if(activeEditorTab && editorTabs[activeEditorTab]){
-                saveEditor(activeEditorTab, editorTabs[activeEditorTab].path);
-            }
-        }
-        if((e.ctrlKey || e.metaKey) && (e.key === '`' || e.key === '~')){
-            e.preventDefault();
-            toggleTerminalPanel();
-        }
-        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b'){
-            e.preventDefault();
-            toggleFileManager();
-        }
-        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f'){
-            const fi = document.getElementById('fe-filter');
-            if(fi && fileManagerOpen){
-                e.preventDefault();
-                fi.focus();
-                fi.select();
-            }
-        }
-        if(e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')){
-            const tag = document.activeElement ? document.activeElement.tagName.toLowerCase() : '';
-            if(tag === 'input' || (tag === 'textarea' && !document.activeElement.closest('.CodeMirror'))){
-                return;
-            }
-            const hasModal = Array.from(document.querySelectorAll('.modal-overlay')).some(m => getComputedStyle(m).display !== 'none');
-            if(hasModal) return;
-
-            e.preventDefault();
-            if(e.key === 'ArrowUp'){
-                focusEditorPane();
-            } else {
-                focusTerminalPane();
-            }
-        }
-        if(e.key === 'Escape'){
-            const jm = document.getElementById('join-modal');
-            if(jm && jm.style.display !== 'none') closeJoinModal();
-            const cf = document.getElementById('confirm-modal');
-            if(cf && cf.style.display !== 'none') closeConfirm(false);
-            const hm = document.getElementById('help-modal');
-            if(hm && hm.style.display !== 'none') toggleHelpModal();
-            const sm = document.getElementById('share-modal');
-            if(sm && sm.style.display !== 'none') toggleShareModal(false);
-            const sp = document.getElementById('syntax-picker-popover');
-            if(sp && sp.style.display !== 'none') sp.style.display = 'none';
-        }
-    });
-
     // Dismiss syntax picker on outside click
     document.addEventListener('click', e => {
         const pop = document.getElementById('syntax-picker-popover');
@@ -4238,6 +4374,40 @@ window.addEventListener('DOMContentLoaded',async()=>{
     initPreviewResizer();
     setActiveContext('terminal');
     updateFullscreenUI(true);
+
+    // Load relay config with a timeout: used for the WS URL fallback and version badge.
+    let wsPath='/ws-rmte';
+    try{
+        const cfgController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const cfgTimer = cfgController ? setTimeout(() => cfgController.abort(), 3000) : null;
+        const r=await fetch('config.json',{cache:'no-store',signal:cfgController?cfgController.signal:undefined});
+        if(cfgTimer) clearTimeout(cfgTimer);
+        if(r.ok){
+            const c=await r.json();
+            if(c.ws_path)wsPath=c.ws_path;
+            if(c.version){const b=document.getElementById('brand-version');if(b)b.innerText=c.version.startsWith('v')?c.version:(c.version==='dev'?'dev':'v'+c.version);}
+        }
+    }catch(e){}
+
+    // Fallback: derive WS URL from the page origin + relay config (ws_path)
+    if(!document.getElementById('server').value){
+        document.getElementById('server').value=(location.protocol==='https:'?'wss://':'ws://')+location.host+wsPath;
+    }
+
+    // Focus password field if server+session already filled but password is empty
+    if(document.getElementById('server').value&&document.getElementById('sessionId').value&&!document.getElementById('password').value){
+        document.getElementById('password').focus();
+    }
+
+    const ready=document.getElementById('server').value&&document.getElementById('sessionId').value&&document.getElementById('password').value;
+    if(ready&&fromHashLink){
+        // One-click link: join immediately if we know the user's name, otherwise ask once.
+        if(document.getElementById('username').value.trim())connect();
+        else showJoinModal();
+    } else if(ready&&shouldAutoconnect){
+        // Only autoconnect if this specific session has autoconnect flag set!
+        connect();
+    }
 });
 
 function initWorkbenchResizer() {

@@ -1226,6 +1226,7 @@ button:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
 .fe-confirm .fc-no { background: transparent; color: var(--color-ink-2); border: 1px solid var(--color-border); }
 
 #fe-list { flex-grow: 1; overflow-y: auto; padding: var(--space-2xs) 0; }
+#fe-list.fe-loading { opacity: 0.6; pointer-events: none; transition: opacity 0.15s ease; }
 
 .fe-item {
     display: flex;

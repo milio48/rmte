@@ -106,6 +106,15 @@
             border-radius: 999px;
         }
 
+        .refresh-pill.stale {
+            color: var(--danger);
+            border-color: rgba(248, 81, 73, 0.45);
+        }
+        .refresh-pill.stale .pulse-dot {
+            background: var(--danger);
+            box-shadow: 0 0 6px var(--danger);
+            animation: none;
+        }
         .pulse-dot {
             width: 8px;
             height: 8px;
@@ -488,9 +497,9 @@
             <span class="brand-title">RMTE Dashboard</span>
         </a>
         <div class="header-actions">
-            <div class="refresh-pill">
+            <div class="refresh-pill" id="refresh-pill" title="Polling every 3s">
                 <span class="pulse-dot"></span>
-                <span>Live (3s)</span>
+                <span id="refresh-label">Live (3s)</span>
             </div>
             <button class="btn-logout" onclick="handleLogout()">Sign Out</button>
         </div>
@@ -619,6 +628,8 @@
     <script>
         const API_PREFIX = window.location.pathname.replace(/\/$/, '') + '/api';
         let refreshTimer = null;
+        let statsInFlight = false;
+        let lastActiveHtml = '', lastHistoryHtml = '', lastBanHtml = '';
 
         function formatBytes(bytes) {
             if (!bytes || bytes === 0) return '0 B';
@@ -628,7 +639,23 @@
             return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
         }
 
+        function setRefreshStatus(isStale, reason) {
+            const pill = document.getElementById('refresh-pill');
+            const label = document.getElementById('refresh-label');
+            if (!pill || !label) return;
+            pill.classList.toggle('stale', isStale);
+            if (isStale) {
+                label.textContent = 'Stale (retrying)';
+                pill.title = reason ? `Last refresh failed: ${reason}` : 'Last refresh failed — retrying every 3s';
+            } else {
+                label.textContent = 'Live (3s)';
+                pill.title = `Last updated: ${new Date().toLocaleTimeString()}`;
+            }
+        }
+
         async function fetchStats() {
+            if (statsInFlight) return;
+            statsInFlight = true;
             try {
                 const res = await fetch(API_PREFIX + '/stats', { credentials: 'same-origin' });
                 if (res.status === 401) {
@@ -638,15 +665,22 @@
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
                 hideLogin();
+                setRefreshStatus(false);
                 renderDashboard(data);
             } catch (err) {
                 console.error('Failed to load stats:', err);
+                setRefreshStatus(true, err && err.message ? err.message : 'network error');
+            } finally {
+                statsInFlight = false;
             }
         }
 
         function showLogin() {
             document.getElementById('login-view').style.display = 'flex';
-            if (refreshTimer) clearInterval(refreshTimer);
+            if (refreshTimer) {
+                clearInterval(refreshTimer);
+                refreshTimer = null;
+            }
         }
 
         function hideLogin() {
@@ -805,12 +839,17 @@
             document.getElementById('history-count-badge').textContent = (data.history || []).length;
             document.getElementById('banned-count-badge').textContent = (data.banned_ips || []).length;
 
+            // Capture focused action button / selection so polling re-renders don't steal focus
+            const activeEl = document.activeElement;
+            const focusedBtn = (activeEl && activeEl.tagName === 'BUTTON' && activeEl.dataset && activeEl.dataset.action)
+                ? { action: activeEl.dataset.action, id: activeEl.dataset.id || '', ip: activeEl.dataset.ip || '' }
+                : null;
+
             // Active Sessions Table
             const activeTbody = document.getElementById('active-sessions-tbody');
-            if (!data.active_sessions || data.active_sessions.length === 0) {
-                activeTbody.innerHTML = `<tr><td colspan="8" class="empty-state">No active sessions currently running on relay.</td></tr>`;
-            } else {
-                activeTbody.innerHTML = data.active_sessions.map(s => {
+            const nextActiveHtml = (!data.active_sessions || data.active_sessions.length === 0)
+                ? `<tr><td colspan="8" class="empty-state">No active sessions currently running on relay.</td></tr>`
+                : data.active_sessions.map(s => {
                     const isHeavy = s.file_bytes > 50 * 1024 * 1024;
                     const previewBadge = s.preview_enabled ? 
                         `<span class="badge-pill badge-active">Active</span>` : 
@@ -842,14 +881,16 @@
                         </tr>
                     `;
                 }).join('');
+            if (nextActiveHtml !== lastActiveHtml) {
+                activeTbody.innerHTML = nextActiveHtml;
+                lastActiveHtml = nextActiveHtml;
             }
 
             // History Table
             const histTbody = document.getElementById('history-sessions-tbody');
-            if (!data.history || data.history.length === 0) {
-                histTbody.innerHTML = `<tr><td colspan="7" class="empty-state">No historical sessions recorded yet.</td></tr>`;
-            } else {
-                histTbody.innerHTML = data.history.slice().reverse().map(h => {
+            const nextHistHtml = (!data.history || data.history.length === 0)
+                ? `<tr><td colspan="7" class="empty-state">No historical sessions recorded yet.</td></tr>`
+                : data.history.slice().reverse().map(h => {
                     const totalBytes = (h.bytes_rx || 0) + (h.bytes_tx || 0);
                     const isBan = (h.reason || '').toLowerCase().includes('ban');
                     const reasonClass = isBan ? 'badge-heavy' : 'badge-warn';
@@ -867,14 +908,16 @@
                         </tr>
                     `;
                 }).join('');
+            if (nextHistHtml !== lastHistoryHtml) {
+                histTbody.innerHTML = nextHistHtml;
+                lastHistoryHtml = nextHistHtml;
             }
 
             // Banned IPs Table
             const banTbody = document.getElementById('banned-tbody');
-            if (!data.banned_ips || data.banned_ips.length === 0) {
-                banTbody.innerHTML = `<tr><td colspan="4" class="empty-state">No IP addresses currently blacklisted.</td></tr>`;
-            } else {
-                banTbody.innerHTML = data.banned_ips.map(b => {
+            const nextBanHtml = (!data.banned_ips || data.banned_ips.length === 0)
+                ? `<tr><td colspan="4" class="empty-state">No IP addresses currently blacklisted.</td></tr>`
+                : data.banned_ips.map(b => {
                     const banDate = new Date(b.banned_at).toLocaleString();
                     return `
                         <tr>
@@ -887,6 +930,20 @@
                         </tr>
                     `;
                 }).join('');
+            if (nextBanHtml !== lastBanHtml) {
+                banTbody.innerHTML = nextBanHtml;
+                lastBanHtml = nextBanHtml;
+            }
+
+            if (focusedBtn) {
+                const match = Array.from(document.querySelectorAll('button[data-action]')).find(b =>
+                    b.dataset.action === focusedBtn.action &&
+                    (b.dataset.id || '') === focusedBtn.id &&
+                    (b.dataset.ip || '') === focusedBtn.ip
+                );
+                if (match && document.activeElement !== match) {
+                    try { match.focus({ preventScroll: true }); } catch (e) { match.focus(); }
+                }
             }
         }
 
