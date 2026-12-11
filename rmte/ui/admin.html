@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>RMTE Relay Admin Dashboard</title>
     <link rel="icon" type="image/svg+xml" href="rmte.svg">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -170,6 +170,30 @@
             .metrics-grid {
                 grid-template-columns: repeat(5, 1fr);
             }
+        }
+        @media (max-width: 640px) {
+            body { overflow-x: hidden; }
+            header {
+                padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left));
+                gap: 8px;
+                flex-wrap: wrap;
+            }
+            .header-brand { gap: 8px; min-width: 0; }
+            .brand-title { font-size: 0.96rem; }
+            .header-actions { gap: 8px; margin-left: auto; }
+            main {
+                padding: 14px max(12px, env(safe-area-inset-right)) max(36px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+                gap: 16px;
+            }
+            .metrics-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 10px;
+            }
+            .metric-card { padding: 12px; }
+            .metric-val { font-size: 1.25rem; }
+            .section-header { padding: 12px 14px; }
+            .table-wrap { -webkit-overflow-scrolling: touch; }
+            .login-card { width: calc(100% - 24px); padding: 24px 18px; }
         }
 
         .metric-card {
