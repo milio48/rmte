@@ -14,7 +14,7 @@ let overflowMenuOpen = false;
 let activePeerCount = 0;
 
 // Auto-reconnect state
-let isConnected = false, manualDisconnect = false, hasCompletedAuth = false, hostConnected = false;
+let isConnected = false, manualDisconnect = false, hasCompletedAuth = false, hostConnected = false, pendingReconnectBadge = false;
 let reconnectAttempt = 0, reconnectTimer = null, reconnectCountdown = null;
 const RECONNECT_BASE = 2000, RECONNECT_MAX = 30000;
 let waitingForFileData = false, pendingFileBytes = null, pendingSaveSnapshot = null, pendingEditorPath = null;
@@ -1274,6 +1274,7 @@ async function onJson(msg) {
     _log.in(msg.action||msg.type,msg);
     if(msg.type==='auth_success'){
         const wasReconnect = hasCompletedAuth;
+        pendingReconnectBadge = wasReconnect;
         isConnected=true; hasCompletedAuth=true; hostConnected=true;
         clearReconnectTimer();
         document.getElementById('setup').style.display='none';
@@ -1384,6 +1385,8 @@ async function onJson(msg) {
         case'sync_data':{const b=Uint8Array.from(atob(msg.data),c=>c.charCodeAt(0));await onBinary(b);}break;
         case'presence':updatePresence(msg.tabs, msg.bot_viewers, msg.viewers);break;
         case'chat_history':{
+            const isReconnectReplay = pendingReconnectBadge;
+            pendingReconnectBadge = false;
             const cm=document.getElementById('chat-messages');
             if(cm){
                 const history = msg.history || [];
@@ -1394,7 +1397,7 @@ async function onJson(msg) {
                     const empty = cm.querySelector('.chat-empty-state');
                     if(empty) empty.remove();
                     if(existing.length === 0){
-                        history.forEach(m=>appendChat(m.sender,m.message,m.time,{quiet:true,id:m.id,viewerId:m.viewer_id}));
+                        history.forEach(m=>appendChat(m.sender,m.message,m.time,{quiet:!isReconnectReplay,id:m.id,viewerId:m.viewer_id}));
                     } else {
                         const existingIds = new Set();
                         const seenCounts = new Map();
@@ -1419,7 +1422,7 @@ async function onJson(msg) {
                                 seenCounts.set(key, cnt - 1);
                                 return;
                             }
-                            appendChat(m.sender, m.message, m.time, {beforeEl:liveAnchor,quiet:true,id:m.id,viewerId:m.viewer_id});
+                            appendChat(m.sender, m.message, m.time, {beforeEl:liveAnchor,quiet:!isReconnectReplay,id:m.id,viewerId:m.viewer_id});
                         });
                     }
                 }
@@ -1589,7 +1592,10 @@ function updateEditorEmptyState(){
     if(emptyState) emptyState.style.display = hasFiles ? 'none' : 'flex';
     updateWorkbenchCollapseState();
     const etEl = document.getElementById('editor-tabs');
-    if(etEl) updateTabBarOverflow(etEl);
+    if(etEl){
+        etEl.onscroll = () => updateTabBarOverflow(etEl);
+        updateTabBarOverflow(etEl);
+    }
     setTimeout(refitActive, 50);
 }
 
