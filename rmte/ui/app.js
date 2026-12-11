@@ -18,7 +18,7 @@ let isConnected = false, manualDisconnect = false;
 let reconnectAttempt = 0, reconnectTimer = null, reconnectCountdown = null;
 const RECONNECT_BASE = 2000, RECONNECT_MAX = 30000;
 let waitingForFileData = false, pendingFileBytes = null, pendingSaveSnapshot = null, pendingEditorPath = null;
-let pendingDownload = false, pendingDownloadName = null;
+let pendingDownload = false, pendingDownloadName = null, pendingOpenView = null;
 let uploadQueue = [], uploadActive = false, fileOpBusy = false;
 let fileOpTimer = null, fileOpKind = null, fileOpLabel = '';
 const FILE_OP_TIMEOUT_MS = 30000;
@@ -26,6 +26,12 @@ let pingTimer = null;
 const DATA_CH = 255;
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'avif']);
+const PDF_EXT = new Set(['pdf']);
+const AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a']);
+const VIDEO_EXT = new Set(['mp4', 'mkv', 'avi', 'mov', 'webm', 'wmv']);
+const MD_EXT = new Set(['md', 'markdown']);
+const HTML_EXT = new Set(['html', 'htm']);
+const OPEN_WITH_PREFS_KEY = 'rmte_open_with_prefs';
 const BINARY_EXT = new Set([
     'exe', 'dll', 'so', 'dylib', 'bin', 'o', 'a', 'lib', 'iso', 'img',
     'zip', 'tar', 'gz', 'tgz', 'bz2', 'tbz2', 'xz', 'txz', '7z', 'rar', 'zst',
@@ -107,6 +113,255 @@ function getImageMime(path){
         gif: 'image/gif', webp: 'image/webp', ico: 'image/x-icon', bmp: 'image/bmp', avif: 'image/avif'
     };
     return mimes[ext] || 'image/png';
+}
+
+function getMediaKind(path){
+    const ext = getFileExt(path);
+    if(IMAGE_EXT.has(ext)) return 'image';
+    if(PDF_EXT.has(ext)) return 'pdf';
+    if(AUDIO_EXT.has(ext)) return 'audio';
+    if(VIDEO_EXT.has(ext)) return 'video';
+    if(MD_EXT.has(ext)) return 'markdown';
+    if(HTML_EXT.has(ext)) return 'html';
+    return null;
+}
+
+function getMediaMime(path){
+    const ext = getFileExt(path);
+    if(IMAGE_EXT.has(ext)) return getImageMime(path);
+    const mimes = {
+        pdf: 'application/pdf',
+        mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', flac: 'audio/flac', aac: 'audio/aac', m4a: 'audio/mp4',
+        mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime', webm: 'video/webm', wmv: 'video/x-ms-wmv'
+    };
+    return mimes[ext] || 'application/octet-stream';
+}
+
+function isMediaViewTab(et){
+    return Boolean(et && et.view === 'preview' && (et.mediaKind === 'image' || et.mediaKind === 'pdf' || et.mediaKind === 'audio' || et.mediaKind === 'video'));
+}
+
+function getSavedViewPref(path){
+    const ext = getFileExt(path);
+    if(!ext) return '';
+    try {
+        const raw = localStorage.getItem(OPEN_WITH_PREFS_KEY);
+        if(!raw) return '';
+        const prefs = JSON.parse(raw);
+        return typeof prefs[ext] === 'string' ? prefs[ext] : '';
+    } catch(e) { return ''; }
+}
+
+function saveViewPref(path, view){
+    const ext = getFileExt(path);
+    if(!ext || !view || view === 'download') return;
+    try {
+        const raw = localStorage.getItem(OPEN_WITH_PREFS_KEY);
+        const prefs = raw ? JSON.parse(raw) : {};
+        prefs[ext] = view;
+        localStorage.setItem(OPEN_WITH_PREFS_KEY, JSON.stringify(prefs));
+    } catch(e) {}
+}
+
+function getApplicableViewers(path, forceBinary = false){
+    const ext = getFileExt(path);
+    if(ext === 'svg'){
+        return [
+            { id: 'preview', label: 'Preview' },
+            { id: 'code', label: 'Code' },
+            { id: 'download', label: 'Download' }
+        ];
+    }
+    if(IMAGE_EXT.has(ext)){
+        return [
+            { id: 'preview', label: 'Preview' },
+            { id: 'text', label: 'Open as Text' },
+            { id: 'binary', label: 'Hex / Binary' },
+            { id: 'download', label: 'Download' }
+        ];
+    }
+    if(MD_EXT.has(ext)){
+        return [
+            { id: 'preview', label: 'Preview' },
+            { id: 'code', label: 'Code' },
+            { id: 'download', label: 'Download' }
+        ];
+    }
+    if(HTML_EXT.has(ext)){
+        return [
+            { id: 'preview', label: 'Preview' },
+            { id: 'code', label: 'Code' },
+            { id: 'download', label: 'Download' }
+        ];
+    }
+    if(PDF_EXT.has(ext) || AUDIO_EXT.has(ext) || VIDEO_EXT.has(ext)){
+        return [
+            { id: 'preview', label: 'Preview' },
+            { id: 'binary', label: 'Hex / Binary' },
+            { id: 'download', label: 'Download' }
+        ];
+    }
+    if(forceBinary || BINARY_EXT.has(ext)){
+        return [
+            { id: 'binary', label: 'Binary / Hex' },
+            { id: 'text', label: 'Open as Text' },
+            { id: 'download', label: 'Download' }
+        ];
+    }
+    return [
+        { id: 'text', label: 'Text Editor' },
+        { id: 'binary', label: 'Hex / Binary' },
+        { id: 'download', label: 'Download' }
+    ];
+}
+
+function getDefaultView(path, forceBinary = false){
+    const viewers = getApplicableViewers(path, forceBinary).filter(v => v.id !== 'download');
+    const saved = getSavedViewPref(path);
+    if(saved && viewers.some(v => v.id === saved)) return saved;
+    const ext = getFileExt(path);
+    if(IMAGE_EXT.has(ext) || MD_EXT.has(ext) || PDF_EXT.has(ext) || AUDIO_EXT.has(ext) || VIDEO_EXT.has(ext)) return 'preview';
+    if(HTML_EXT.has(ext)) return 'code';
+    if(forceBinary || BINARY_EXT.has(ext)) return 'binary';
+    return 'text';
+}
+
+function isSafePreviewUrl(rawUrl){
+    const u = String(rawUrl || '').trim();
+    if(!u) return false;
+    if(u.startsWith('#') || u.startsWith('/') || u.startsWith('./') || u.startsWith('../')) return true;
+    const lower = u.toLowerCase();
+    return lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:');
+}
+
+function formatInlineMarkdown(escaped){
+    const codes = [];
+    let s = escaped.replace(/`([^`]+)`/g, (_, code) => {
+        const idx = codes.length;
+        codes.push(`<code>${code}</code>`);
+        return `\u0000MD_CODE_${idx}\u0000`;
+    });
+    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+        if(!isSafePreviewUrl(url)) return alt;
+        return `<img src="${url}" alt="${alt}">`;
+    });
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+        if(!isSafePreviewUrl(url)) return label;
+        return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    });
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    return s.replace(/\u0000MD_CODE_(\d+)\u0000/g, (_, i) => codes[Number(i)] || '');
+}
+
+function renderMarkdownHtml(mdText){
+    const escaped = esc(String(mdText || '')).replace(/\r\n/g, '\n');
+    const lines = escaped.split('\n');
+    const out = [];
+    let inCode = false, codeLines = [], listTag = null, inQuote = false;
+    const closeList = () => { if(listTag){ out.push(`</${listTag}>`); listTag = null; } };
+    const closeQuote = () => { if(inQuote){ out.push('</blockquote>'); inQuote = false; } };
+
+    for(let i = 0; i < lines.length; i++){
+        const line = lines[i];
+        const fence = line.match(/^```(.*)$/);
+        if(fence){
+            closeList(); closeQuote();
+            if(!inCode){
+                inCode = true;
+                codeLines = [];
+            } else {
+                out.push(`<pre><code>${codeLines.join('\n')}</code></pre>`);
+                inCode = false;
+            }
+            continue;
+        }
+        if(inCode){ codeLines.push(line); continue; }
+        if(/^\s*$/.test(line)){ closeList(); closeQuote(); continue; }
+        if(/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(line)){
+            closeList(); closeQuote();
+            out.push('<hr>');
+            continue;
+        }
+        const h = line.match(/^(#{1,6})\s+(.+)$/);
+        if(h){
+            closeList(); closeQuote();
+            const lvl = h[1].length;
+            out.push(`<h${lvl}>${formatInlineMarkdown(h[2])}</h${lvl}>`);
+            continue;
+        }
+        const bq = line.match(/^&gt;\s?(.*)$/);
+        if(bq){
+            closeList();
+            if(!inQuote){ out.push('<blockquote>'); inQuote = true; }
+            out.push(`<p>${formatInlineMarkdown(bq[1])}</p>`);
+            continue;
+        }
+        closeQuote();
+        const ul = line.match(/^\s*[-*+]\s+(.+)$/);
+        if(ul){
+            if(listTag !== 'ul'){ closeList(); out.push('<ul>'); listTag = 'ul'; }
+            out.push(`<li>${formatInlineMarkdown(ul[1])}</li>`);
+            continue;
+        }
+        const ol = line.match(/^\s*\d+\.\s+(.+)$/);
+        if(ol){
+            if(listTag !== 'ol'){ closeList(); out.push('<ol>'); listTag = 'ol'; }
+            out.push(`<li>${formatInlineMarkdown(ol[1])}</li>`);
+            continue;
+        }
+        closeList();
+        out.push(`<p>${formatInlineMarkdown(line)}</p>`);
+    }
+    if(inCode) out.push(`<pre><code>${codeLines.join('\n')}</code></pre>`);
+    closeList();
+    closeQuote();
+    const isLight = typeof document !== 'undefined' && document.documentElement && document.documentElement.getAttribute('data-theme') === 'light';
+    const bg = isLight ? '#ffffff' : '#0f131a';
+    const fg = isLight ? '#1f2328' : '#e6edf3';
+    const muted = isLight ? '#57606a' : '#8b949e';
+    const border = isLight ? '#d0d7de' : '#2b323b';
+    const codeBg = isLight ? '#f6f8fa' : '#161b22';
+    const link = isLight ? '#0969da' : '#58a6ff';
+    return `<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;padding:24px 28px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.65;background:${bg};color:${fg};word-wrap:break-word;}
+h1,h2,h3,h4,h5,h6{margin:1.2em 0 .5em;line-height:1.25;border-bottom:1px solid ${border};padding-bottom:.25em;}
+h3,h4,h5,h6{border-bottom:none;}
+a{color:${link};}
+code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:90%;background:${codeBg};padding:2px 5px;border-radius:4px;}
+pre{background:${codeBg};padding:12px 14px;border-radius:6px;overflow-x:auto;border:1px solid ${border};}
+pre code{background:transparent;padding:0;}
+blockquote{margin:0 0 1em;padding:0 1em;color:${muted};border-left:3px solid ${border};}
+ul,ol{padding-left:1.5em;}
+hr{border:none;border-top:1px solid ${border};margin:1.5em 0;}
+img{max-width:100%;height:auto;border-radius:6px;}
+</style></head><body>${out.join('\n')}</body></html>`;
+}
+
+function formatHexPeek(bytes, maxBytes = 512){
+    if(!bytes || !bytes.byteLength) return '(empty file)';
+    const n = Math.min(bytes.byteLength, maxBytes);
+    const lines = [];
+    for(let off = 0; off < n; off += 16){
+        const hex = [];
+        let ascii = '';
+        for(let i = 0; i < 16; i++){
+            if(off + i < n){
+                const b = bytes[off + i];
+                hex.push(b.toString(16).padStart(2, '0'));
+                ascii += (b >= 32 && b <= 126) ? String.fromCharCode(b) : '.';
+            } else {
+                hex.push('  ');
+            }
+        }
+        const offHex = off.toString(16).padStart(8, '0');
+        lines.push(`${offHex}  ${hex.slice(0, 8).join(' ')}  ${hex.slice(8).join(' ')}  |${ascii}|`);
+    }
+    if(bytes.byteLength > maxBytes){
+        lines.push(`... (${bytes.byteLength - maxBytes} more bytes)`);
+    }
+    return lines.join('\n');
 }
 
 function getCodeMirrorMode(path) {
@@ -604,6 +859,7 @@ function resetFileOpState(){
     pendingEditorPath = null;
     pendingDownload = false;
     pendingDownloadName = null;
+    pendingOpenView = null;
     currentTransferId = 0;
     uploadActive = false;
     fileOpBusy = false;
@@ -1153,27 +1409,41 @@ async function onBinary(raw) {
             const targetPath=pendingEditorPath;
             const isDl=pendingDownload;
             const dlName=pendingDownloadName||basename(targetPath)||'download';
+            const requestedView=pendingOpenView;
             fileOpDone();
             if(isDl){
                 const savedName=triggerBytesDownload(bytes,dlName);
                 showToast(`Downloaded ${savedName}`);
-            } else if(isImageFile(targetPath)){
-                const mime=getImageMime(targetPath);
-                const blob=new Blob([bytes],{type:mime});
-                const blobUrl=URL.createObjectURL(blob);
-                openImageTab(targetPath,blobUrl,bytes.byteLength,bytes);
-            } else if(isBinaryFile(targetPath)){
-                openEditorTab(targetPath,'',{rawBytes:bytes,forceBinary:true});
+                return;
+            }
+            const mediaKind=getMediaKind(targetPath);
+            const isSvg=getFileExt(targetPath)==='svg';
+            let text='';
+            let verdictIsBinary=false;
+            if(isBinaryFile(targetPath)){
+                verdictIsBinary=true;
+            } else if(mediaKind==='image'&&!isSvg){
+                verdictIsBinary=true;
             } else {
                 const verdict=detectBinaryPayload(bytes);
-                if(verdict.isBinary){
-                    _log.info('Binary file detected',{path:targetPath,bytes:bytes.byteLength,reason:verdict.reason});
-                    openEditorTab(targetPath,'',{rawBytes:bytes,forceBinary:true});
-                } else {
-                    _log.info('File received',{bytes:bytes.byteLength});
-                    openEditorTab(targetPath,verdict.text,{rawBytes:bytes});
-                }
+                verdictIsBinary=verdict.isBinary;
+                if(!verdict.isBinary) text=verdict.text;
             }
+            const targetView=requestedView||getDefaultView(targetPath,verdictIsBinary);
+            if(targetView==='text'&&verdictIsBinary){
+                text=new TextDecoder().decode(bytes);
+            } else if((targetView==='code'||targetView==='preview')&&(mediaKind==='markdown'||mediaKind==='html'||isSvg)&&!text){
+                text=new TextDecoder().decode(bytes);
+            }
+            const isForcedBinaryText = (targetView==='text' || targetView==='code') && verdictIsBinary;
+            _log.info('File received',{path:targetPath,bytes:bytes.byteLength,view:targetView});
+            openEditorTab(targetPath,text,{
+                rawBytes:bytes,
+                view:targetView,
+                forceBinary:verdictIsBinary,
+                forceText:(targetView==='text'||targetView==='code'),
+                readOnlyBinary:isForcedBinaryText
+            });
             return;
         }
         const iv=raw.slice(1,13),ct=raw.slice(13);
@@ -1223,7 +1493,7 @@ function activateEditorTab(id){
         setMobileWorkbenchPane('editor');
     }
 
-    if(editorTabs[id] && editorTabs[id].type === 'image'){
+    if(isMediaViewTab(editorTabs[id])){
         setActiveContext('media');
     } else {
         setActiveContext('editor');
@@ -1271,7 +1541,7 @@ function focusEditorPane(){
     }
     if(activeEditorTab && editorTabs[activeEditorTab]){
         const et = editorTabs[activeEditorTab];
-        if(et.type === 'image') setActiveContext('media');
+        if(isMediaViewTab(et)) setActiveContext('media');
         else setActiveContext('editor');
         if(et.cm){
             try { et.cm.focus(); } catch(e){}
@@ -1611,7 +1881,7 @@ function removeTermTab(tabId){
         else {
             activeTerminalTab = null;
             if(activeEditorTab && editorTabs[activeEditorTab]){
-                setActiveContext(editorTabs[activeEditorTab].type === 'image' ? 'media' : 'editor');
+                setActiveContext(isMediaViewTab(editorTabs[activeEditorTab]) ? 'media' : 'editor');
             } else if(webPreviewOpen){
                 setActiveContext('preview');
             } else {
@@ -1653,15 +1923,544 @@ function checkDirty(id){
     if(tabEl) tabEl.classList.toggle('dirty', isDirty);
 }
 
+function ensureBlobUrlForTab(tabState, overrideBytes, overrideMime){
+    if(tabState.blobUrl){
+        try { URL.revokeObjectURL(tabState.blobUrl); } catch(e){}
+        tabState.blobUrl = null;
+    }
+    const bytes = overrideBytes || tabState.rawBytes;
+    if(!bytes) return null;
+    const blob = new Blob([bytes], { type: overrideMime || getMediaMime(tabState.path) });
+    tabState.blobUrl = URL.createObjectURL(blob);
+    return tabState.blobUrl;
+}
+
+function getTabBadgeLabel(tabState){
+    if(!tabState) return 'Text';
+    if(tabState.view === 'binary') return 'Binary';
+    if(tabState.view === 'preview'){
+        const mk = tabState.mediaKind;
+        if(mk === 'pdf') return 'PDF';
+        if(mk === 'audio') return 'Audio';
+        if(mk === 'video') return 'Video';
+        if(mk === 'markdown') return 'Markdown';
+        if(mk === 'html') return 'HTML';
+        if(mk === 'image') return getFileExt(tabState.path).toUpperCase() || 'Image';
+    }
+    return getLang(tabState.path);
+}
+
+function getTabLiveTextForRender(tabState){
+    if(tabState.cm || tabState.textarea) return getEditorValue(tabState);
+    if(typeof tabState.original === 'string' && tabState.original.length > 0) return tabState.original;
+    if(tabState.rawBytes) return new TextDecoder().decode(tabState.rawBytes);
+    return '';
+}
+
+function ensureEditorPaneForTab(tabState, initialText, readOnlyBinary){
+    if(tabState.editorPaneEl && (tabState.cm || tabState.textarea)){
+        return;
+    }
+    const cont = tabState.contEl;
+    if(!cont) return;
+    if(!tabState.editorPaneEl){
+        tabState.editorPaneEl = document.createElement('div');
+        tabState.editorPaneEl.className = 'tab-view-pane tab-editor-pane';
+        cont.appendChild(tabState.editorPaneEl);
+    }
+    const pane = tabState.editorPaneEl;
+    pane.innerHTML = '';
+
+    const text = typeof initialText === 'string' ? initialText : getTabLiveTextForRender(tabState);
+    tabState.original = text;
+    tabState.readOnly = Boolean(readOnlyBinary);
+    tabState.confirmBinarySave = Boolean(readOnlyBinary);
+
+    if(tabState.readOnly){
+        const banner = document.createElement('div');
+        banner.className = 'editor-readonly-banner';
+        banner.innerHTML = `<span>Opened binary / non-UTF-8 file as text (read-only). Saving may corrupt binary data.</span>`;
+        const unlockBtn = document.createElement('button');
+        unlockBtn.className = 'editor-btn-secondary';
+        unlockBtn.innerText = 'Enable Editing';
+        unlockBtn.onclick = () => {
+            tabState.readOnly = false;
+            tabState.confirmBinarySave = true;
+            if(tabState.cm) tabState.cm.setOption('readOnly', false);
+            if(tabState.textarea) tabState.textarea.readOnly = false;
+            renderTabBar(tabState);
+            banner.innerHTML = `<span>Editing enabled for binary/non-UTF-8 file. Save will ask for confirmation.</span>`;
+        };
+        banner.appendChild(unlockBtn);
+        pane.appendChild(banner);
+    }
+
+    let cmInstance = null, taInstance = null;
+    if(typeof CodeMirror !== 'undefined'){
+        try {
+            cmInstance = CodeMirror(pane, {
+                value: text,
+                mode: getCodeMirrorMode(tabState.path),
+                theme: document.documentElement.getAttribute('data-theme') === 'light' ? 'default' : 'material-darker',
+                lineNumbers: true,
+                indentUnit: 4,
+                tabSize: 4,
+                indentWithTabs: true,
+                lineWrapping: window.innerWidth <= 768,
+                readOnly: tabState.readOnly
+            });
+            cmInstance.on('change', () => checkDirty(tabState.id));
+            const cursorListener = () => {
+                if (activeEditorTab === tabState.id) updateCursorStatus();
+            };
+            cmInstance.on('cursorActivity', cursorListener);
+            cmInstance.on('focus', () => {
+                setActiveContext('editor');
+            });
+            tabState.cm = cmInstance;
+            tabState.cursorListener = cursorListener;
+        } catch(cmErr){
+            console.warn('CodeMirror failed to initialize, falling back to textarea:', cmErr);
+            cmInstance = null;
+        }
+    }
+    if(!cmInstance){
+        taInstance = document.createElement('textarea');
+        taInstance.className = 'editor-textarea';
+        taInstance.spellcheck = false;
+        taInstance.value = text;
+        taInstance.readOnly = tabState.readOnly;
+        taInstance.addEventListener('keydown', e => {
+            if(e.key === 'Tab' && !taInstance.readOnly){
+                e.preventDefault();
+                const s = taInstance.selectionStart;
+                taInstance.value = taInstance.value.substring(0, s) + '\t' + taInstance.value.substring(taInstance.selectionEnd);
+                taInstance.selectionStart = taInstance.selectionEnd = s + 1;
+            }
+        });
+        taInstance.addEventListener('input', () => checkDirty(tabState.id));
+        taInstance.addEventListener('click', () => {
+            if (activeEditorTab === tabState.id) updateCursorStatus();
+        });
+        taInstance.addEventListener('keyup', () => {
+            if (activeEditorTab === tabState.id) updateCursorStatus();
+        });
+        taInstance.addEventListener('focus', () => {
+            setActiveContext('editor');
+        });
+        pane.appendChild(taInstance);
+        tabState.textarea = taInstance;
+    }
+}
+
+function applyImageZoom(tabState, imgEl){
+    if(!imgEl) return;
+    if(tabState.zoomMode === 'fit'){
+        imgEl.style.width = '';
+        imgEl.style.maxWidth = '100%';
+        imgEl.style.maxHeight = '100%';
+        imgEl.classList.remove('is-zoomed');
+    } else {
+        const natW = tabState.naturalWidth || imgEl.naturalWidth || 0;
+        const pct = tabState.zoomScale || 1;
+        imgEl.style.maxWidth = 'none';
+        imgEl.style.maxHeight = 'none';
+        imgEl.style.width = natW ? Math.round(natW * pct) + 'px' : Math.round(pct * 100) + '%';
+        imgEl.classList.add('is-zoomed');
+    }
+}
+
+function renderPreviewPaneForTab(tabState){
+    const cont = tabState.contEl;
+    if(!cont) return;
+    if(!tabState.previewPaneEl){
+        tabState.previewPaneEl = document.createElement('div');
+        tabState.previewPaneEl.className = 'tab-view-pane tab-preview-pane';
+        cont.appendChild(tabState.previewPaneEl);
+    }
+    const pane = tabState.previewPaneEl;
+    pane.innerHTML = '';
+    const mk = tabState.mediaKind;
+    const isSvg = getFileExt(tabState.path) === 'svg';
+
+    if(mk === 'image'){
+        const bytesForImg = (isSvg && (tabState.cm || tabState.textarea))
+            ? new TextEncoder().encode(getEditorValue(tabState))
+            : tabState.rawBytes;
+        const url = ensureBlobUrlForTab(tabState, bytesForImg, getImageMime(tabState.path));
+        const viewport = document.createElement('div');
+        viewport.className = 'image-viewport';
+        const img = document.createElement('img');
+        img.id = 'img-el-' + CSS.escape(tabState.id);
+        img.className = 'image-preview-img';
+        img.alt = basename(tabState.path);
+        img.src = url || '';
+        tabState.zoomMode = tabState.zoomMode || 'fit';
+        tabState.zoomScale = tabState.zoomScale || 1;
+        applyImageZoom(tabState, img);
+        img.onclick = () => {
+            if(tabState.zoomMode === 'fit'){
+                tabState.zoomMode = 'actual';
+                tabState.zoomScale = 1;
+            } else {
+                tabState.zoomMode = 'fit';
+            }
+            applyImageZoom(tabState, img);
+            renderTabBar(tabState);
+        };
+        img.onload = () => {
+            tabState.naturalWidth = img.naturalWidth;
+            tabState.naturalHeight = img.naturalHeight;
+            applyImageZoom(tabState, img);
+            const dimEl = document.getElementById('img-dim-' + CSS.escape(tabState.id));
+            if(dimEl && img.naturalWidth){
+                dimEl.innerText = `${img.naturalWidth} × ${img.naturalHeight} px`;
+            }
+            if(activeEditorTab === tabState.id && activeContext === 'media'){
+                updateMediaStatus(tabState);
+            }
+        };
+        img.onerror = () => {
+            img.style.display = 'none';
+            const dimEl = document.getElementById('img-dim-' + CSS.escape(tabState.id));
+            if(dimEl) dimEl.innerText = 'Image load failed';
+            if(tabState.rawBytes && !viewport.querySelector('.img-error-fallback')){
+                const fb = document.createElement('div');
+                fb.className = 'img-error-fallback';
+                fb.innerHTML = `<span>Image failed to decode (may be plaintext or corrupted).</span>`;
+                const fbBtn = document.createElement('button');
+                fbBtn.className = 'editor-btn-secondary';
+                fbBtn.innerHTML = `${svgIcon('langText', { size: 14 })}<span>Open as Text Anyway</span>`;
+                fbBtn.onclick = async () => {
+                    const bytesNow = tabState.rawBytes;
+                    if(bytesNow && bytesNow.byteLength > 2 * 1024 * 1024){
+                        const ok = await uiConfirm(`This file is large (${fmtSize(bytesNow.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
+                        if(!ok) return;
+                    }
+                    switchTabView(tabState, 'text', { readOnlyBinary: !isSvg });
+                };
+                fb.appendChild(fbBtn);
+                viewport.appendChild(fb);
+            }
+            if(activeEditorTab === tabState.id && activeContext === 'media'){
+                updateMediaStatus(tabState);
+            }
+        };
+        viewport.appendChild(img);
+        pane.appendChild(viewport);
+        return;
+    }
+
+    if(mk === 'markdown'){
+        const srcText = getTabLiveTextForRender(tabState);
+        const frame = document.createElement('iframe');
+        frame.className = 'sandbox-preview-frame';
+        frame.setAttribute('sandbox', '');
+        frame.srcdoc = renderMarkdownHtml(srcText);
+        pane.appendChild(frame);
+        return;
+    }
+
+    if(mk === 'html'){
+        const srcText = getTabLiveTextForRender(tabState);
+        const frame = document.createElement('iframe');
+        frame.className = 'sandbox-preview-frame';
+        frame.setAttribute('sandbox', tabState.allowHtmlScripts ? 'allow-scripts' : '');
+        frame.srcdoc = srcText;
+        pane.appendChild(frame);
+        return;
+    }
+
+    if(mk === 'pdf'){
+        const url = ensureBlobUrlForTab(tabState, tabState.rawBytes, 'application/pdf');
+        const frame = document.createElement('iframe');
+        frame.className = 'pdf-preview-frame';
+        frame.src = url || 'about:blank';
+        pane.appendChild(frame);
+        return;
+    }
+
+    if(mk === 'audio'){
+        const url = ensureBlobUrlForTab(tabState, tabState.rawBytes, getMediaMime(tabState.path));
+        const wrap = document.createElement('div');
+        wrap.className = 'media-player-card';
+        wrap.innerHTML = `<div class="media-player-icon">${fileIcon(tabState.path, { size: 36 })}</div><div class="media-player-title">${esc(basename(tabState.path))}</div><div class="media-player-meta">${fmtSize(tabState.sizeBytes || 0)}</div>`;
+        const audio = document.createElement('audio');
+        audio.controls = true;
+        audio.src = url || '';
+        wrap.appendChild(audio);
+        pane.appendChild(wrap);
+        return;
+    }
+
+    if(mk === 'video'){
+        const url = ensureBlobUrlForTab(tabState, tabState.rawBytes, getMediaMime(tabState.path));
+        const wrap = document.createElement('div');
+        wrap.className = 'media-player-card is-video';
+        const video = document.createElement('video');
+        video.controls = true;
+        video.playsInline = true;
+        video.src = url || '';
+        wrap.appendChild(video);
+        pane.appendChild(wrap);
+    }
+}
+
+function renderBinaryPaneForTab(tabState){
+    const cont = tabState.contEl;
+    if(!cont) return;
+    if(!tabState.binaryPaneEl){
+        tabState.binaryPaneEl = document.createElement('div');
+        tabState.binaryPaneEl.className = 'tab-view-pane tab-binary-pane';
+        cont.appendChild(tabState.binaryPaneEl);
+    }
+    const pane = tabState.binaryPaneEl;
+    pane.innerHTML = '';
+    const bytes = tabState.rawBytes;
+    const byteLen = bytes ? bytes.byteLength : (tabState.sizeBytes || 0);
+
+    const bp = document.createElement('div');
+    bp.className = 'binary-preview';
+    const bpTitle = isBinaryFile(tabState.path) ? 'Binary file — hex peek & download' : 'Binary file — cannot preview';
+    bp.innerHTML = `<span class="bp-icon">${fileIcon(tabState.path)}</span><span class="bp-msg">${bpTitle}</span><span class="bp-msg" style="font-size:11px;color:var(--color-ink-3,#8b949e)">${fmtSize(byteLen)} · ${esc(tabState.path)}</span>`;
+
+    const bpActions = document.createElement('div');
+    bpActions.className = 'binary-preview-actions';
+
+    if(bytes){
+        const dlMainBtn = document.createElement('button');
+        dlMainBtn.className = 'editor-btn-secondary';
+        dlMainBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download (${fmtSize(byteLen)})</span>`;
+        dlMainBtn.onclick = () => {
+            const savedName = triggerBytesDownload(tabState.rawBytes, basename(tabState.path));
+            showToast(`Downloaded ${savedName}`);
+        };
+        bpActions.appendChild(dlMainBtn);
+    }
+
+    const openAnywayBtn = document.createElement('button');
+    openAnywayBtn.className = 'editor-btn-secondary';
+    openAnywayBtn.innerHTML = `${svgIcon('langText', { size: 14 })}<span>Open as Text Anyway</span>`;
+    openAnywayBtn.title = 'Force open this file in read-only text editor';
+    openAnywayBtn.onclick = async () => {
+        const bytesNow = tabState.rawBytes;
+        const lenNow = bytesNow ? bytesNow.byteLength : byteLen;
+        if(lenNow > 2 * 1024 * 1024){
+            const ok = await uiConfirm(`This file is large (${fmtSize(lenNow)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
+            if(!ok) return;
+        }
+        const needRO = isBinaryFile(tabState.path) || (bytesNow ? detectBinaryPayload(bytesNow).isBinary : true);
+        switchTabView(tabState, 'text', { readOnlyBinary: needRO });
+    };
+    bpActions.appendChild(openAnywayBtn);
+    bp.appendChild(bpActions);
+
+    if(bytes && bytes.byteLength > 0){
+        const hexPre = document.createElement('pre');
+        hexPre.className = 'binary-hex-peek';
+        hexPre.innerText = formatHexPeek(bytes, 512);
+        bp.appendChild(hexPre);
+    }
+    pane.appendChild(bp);
+}
+
+function renderTabBar(tabState){
+    const bar = tabState && tabState.barEl;
+    if(!bar) return;
+    const isTextView = tabState.view === 'text' || tabState.view === 'code';
+    const isMedia = tabState.view === 'preview';
+    const mk = tabState.mediaKind;
+    const showImgDims = isMedia && mk === 'image';
+    const curDims = tabState.naturalWidth ? `${tabState.naturalWidth} × ${tabState.naturalHeight} px` : 'Measuring...';
+    const statusElPrev = document.getElementById('estatus-' + CSS.escape(tabState.id));
+    const statusPrev = statusElPrev ? statusElPrev.innerText : '';
+
+    bar.innerHTML = '';
+    const pathSpan = document.createElement('span');
+    pathSpan.className = 'editor-path';
+    pathSpan.innerText = tabState.path;
+    const langSpan = document.createElement('span');
+    langSpan.className = 'editor-lang';
+    langSpan.innerText = getTabBadgeLabel(tabState);
+    const sizeSpan = document.createElement('span');
+    sizeSpan.className = 'editor-size';
+    sizeSpan.innerText = fmtSize(tabState.sizeBytes || 0);
+    const dimSpan = document.createElement('span');
+    dimSpan.className = 'image-dimensions';
+    dimSpan.id = 'img-dim-' + CSS.escape(tabState.id);
+    dimSpan.style.display = showImgDims ? 'inline' : 'none';
+    dimSpan.innerText = curDims;
+    const statusSpan = document.createElement('span');
+    statusSpan.className = 'editor-status';
+    statusSpan.id = 'estatus-' + CSS.escape(tabState.id);
+    statusSpan.innerText = statusPrev;
+
+    bar.appendChild(pathSpan);
+    bar.appendChild(langSpan);
+    bar.appendChild(sizeSpan);
+    bar.appendChild(dimSpan);
+    bar.appendChild(statusSpan);
+
+    const actions = document.createElement('div');
+    actions.className = 'image-bar-actions';
+
+    const switchable = getApplicableViewers(tabState.path, tabState.isBinaryData).filter(v => v.id !== 'download');
+    if(switchable.length >= 2){
+        const seg = document.createElement('div');
+        seg.className = 'view-toggle-group';
+        switchable.forEach(v => {
+            const btn = document.createElement('button');
+            btn.className = 'view-toggle-btn' + (tabState.view === v.id ? ' active' : '');
+            btn.innerText = v.id === 'binary' ? 'Hex' : (v.id === 'text' ? 'Text' : v.label);
+            btn.title = `Switch view to ${v.label}`;
+            btn.onclick = () => {
+                saveViewPref(tabState.path, v.id);
+                const ro = v.id === 'text' && (tabState.isBinaryData || (isImageFile(tabState.path) && getFileExt(tabState.path) !== 'svg'));
+                switchTabView(tabState, v.id, { readOnlyBinary: ro });
+            };
+            seg.appendChild(btn);
+        });
+        actions.appendChild(seg);
+    }
+
+    if(showImgDims){
+        const zoomOutBtn = document.createElement('button');
+        zoomOutBtn.className = 'editor-btn-secondary';
+        zoomOutBtn.innerText = '−';
+        zoomOutBtn.title = 'Zoom out';
+        zoomOutBtn.onclick = () => {
+            tabState.zoomMode = 'actual';
+            tabState.zoomScale = Math.max(0.1, (tabState.zoomScale || 1) / 1.25);
+            applyImageZoom(tabState, document.getElementById('img-el-' + CSS.escape(tabState.id)));
+            renderTabBar(tabState);
+        };
+        const zoomResetBtn = document.createElement('button');
+        zoomResetBtn.className = 'editor-btn-secondary';
+        zoomResetBtn.innerText = tabState.zoomMode === 'fit' ? 'Fit' : Math.round((tabState.zoomScale || 1) * 100) + '%';
+        zoomResetBtn.title = 'Toggle Fit / 100%';
+        zoomResetBtn.onclick = () => {
+            tabState.zoomMode = tabState.zoomMode === 'fit' ? 'actual' : 'fit';
+            if(tabState.zoomMode === 'actual') tabState.zoomScale = 1;
+            applyImageZoom(tabState, document.getElementById('img-el-' + CSS.escape(tabState.id)));
+            renderTabBar(tabState);
+        };
+        const zoomInBtn = document.createElement('button');
+        zoomInBtn.className = 'editor-btn-secondary';
+        zoomInBtn.innerText = '+';
+        zoomInBtn.title = 'Zoom in';
+        zoomInBtn.onclick = () => {
+            tabState.zoomMode = 'actual';
+            tabState.zoomScale = Math.min(8, (tabState.zoomScale || 1) * 1.25);
+            applyImageZoom(tabState, document.getElementById('img-el-' + CSS.escape(tabState.id)));
+            renderTabBar(tabState);
+        };
+        actions.appendChild(zoomOutBtn);
+        actions.appendChild(zoomResetBtn);
+        actions.appendChild(zoomInBtn);
+    }
+
+    if(isMedia && mk === 'html'){
+        const scriptBtn = document.createElement('button');
+        scriptBtn.className = 'editor-btn-secondary';
+        scriptBtn.innerText = tabState.allowHtmlScripts ? 'Scripts: On' : 'Scripts: Off';
+        scriptBtn.title = 'Toggle sandbox allow-scripts for HTML preview (origin remains isolated)';
+        scriptBtn.onclick = () => {
+            tabState.allowHtmlScripts = !tabState.allowHtmlScripts;
+            renderPreviewPaneForTab(tabState);
+            renderTabBar(tabState);
+        };
+        actions.appendChild(scriptBtn);
+    }
+
+    if(isMedia && mk === 'pdf' && tabState.blobUrl){
+        const extLink = document.createElement('a');
+        extLink.className = 'editor-btn-secondary';
+        extLink.href = tabState.blobUrl;
+        extLink.target = '_blank';
+        extLink.rel = 'noopener noreferrer';
+        extLink.innerText = 'Open Tab';
+        extLink.title = 'Open PDF in a new browser tab';
+        actions.appendChild(extLink);
+    }
+
+    if((!isTextView || tabState.view === 'binary') && tabState.rawBytes){
+        const dlBtn = document.createElement('button');
+        dlBtn.className = 'editor-btn-secondary';
+        dlBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download</span>`;
+        dlBtn.title = 'Download file';
+        dlBtn.onclick = () => {
+            const savedName = triggerBytesDownload(tabState.rawBytes, basename(tabState.path));
+            showToast(`Downloaded ${savedName}`);
+        };
+        actions.appendChild(dlBtn);
+    }
+
+    if(isTextView || tabState.cm || tabState.textarea){
+        const saveBtn = document.createElement('button');
+        saveBtn.className = 'editor-save';
+        saveBtn.innerHTML = `${svgIcon('save', { size: 14 })}<span>Save</span>`;
+        if(tabState.readOnly){
+            saveBtn.disabled = true;
+            saveBtn.title = 'Read-only binary view — click Enable Editing to modify';
+        }
+        saveBtn.onclick = () => saveEditor(tabState.id, tabState.path);
+        actions.appendChild(saveBtn);
+    }
+
+    bar.appendChild(actions);
+}
+
+function switchTabView(tabState, targetView, opts){
+    if(!tabState) return;
+    const o = opts || {};
+    tabState.view = targetView;
+    if(tabState.editorPaneEl) tabState.editorPaneEl.style.display = 'none';
+    if(tabState.previewPaneEl) tabState.previewPaneEl.style.display = 'none';
+    if(tabState.binaryPaneEl) tabState.binaryPaneEl.style.display = 'none';
+
+    if(targetView === 'text' || targetView === 'code'){
+        const needRO = o.readOnlyBinary !== undefined
+            ? o.readOnlyBinary
+            : Boolean(tabState.isBinaryData || (isImageFile(tabState.path) && getFileExt(tabState.path) !== 'svg'));
+        ensureEditorPaneForTab(tabState, o.initialText, needRO);
+        if(tabState.editorPaneEl) tabState.editorPaneEl.style.display = 'flex';
+        if(tabState.cm){
+            setTimeout(() => { try { tabState.cm.refresh(); } catch(e){} }, 20);
+        }
+    } else if(targetView === 'preview'){
+        renderPreviewPaneForTab(tabState);
+        if(tabState.previewPaneEl) tabState.previewPaneEl.style.display = 'flex';
+    } else {
+        tabState.view = 'binary';
+        renderBinaryPaneForTab(tabState);
+        if(tabState.binaryPaneEl) tabState.binaryPaneEl.style.display = 'flex';
+    }
+
+    renderTabBar(tabState);
+    if(activeEditorTab === tabState.id){
+        setActiveContext(isMediaViewTab(tabState) ? 'media' : 'editor');
+        if(isMediaViewTab(tabState)) updateMediaStatus(tabState);
+    }
+}
+
 function openEditorTab(path, text, opts = false){
     const o = typeof opts === 'boolean' ? { forceText: opts } : (opts || {});
     const forceText = o.forceText === true;
     const forceBinary = o.forceBinary === true;
     const readOnlyBinary = o.readOnlyBinary === true;
-    const rawBytes = o.rawBytes || null;
+    const rawBytes = o.rawBytes || new TextEncoder().encode(text || '');
     const id = 'file:' + path;
+    const mediaKind = getMediaKind(path);
+    const ext = getFileExt(path);
+    const defaultView = o.view || (forceText ? ((MD_EXT.has(ext) || HTML_EXT.has(ext) || ext === 'svg') ? 'code' : 'text') : (forceBinary ? 'binary' : getDefaultView(path, false)));
+
     if(editorTabs[id]){
         const existing = editorTabs[id];
+        if(o.view){
+            switchTabView(existing, o.view, { readOnlyBinary });
+            activateEditorTab(id);
+            return;
+        }
         if(existing.cm || existing.textarea){
             if(isEditorDirty(existing)){
                 activateEditorTab(id);
@@ -1674,196 +2473,66 @@ function openEditorTab(path, text, opts = false){
                 existing.textarea.value = text;
             }
             existing.original = text;
+            existing.rawBytes = rawBytes;
+            existing.sizeBytes = rawBytes.byteLength;
             checkDirty(id);
+            if(existing.view === 'preview') renderPreviewPaneForTab(existing);
+            renderTabBar(existing);
             activateEditorTab(id);
             return;
         }
-        if(forceBinary || existing.type === 'image'){
-            if(rawBytes) existing.rawBytes = rawBytes;
-            activateEditorTab(id);
-            return;
-        }
-        const el = document.getElementById('tab-' + CSS.escape(id)); if(el) el.remove();
-        const contOld = document.getElementById('content-' + CSS.escape(id)); if(contOld) contOld.remove();
-        delete editorTabs[id];
+        existing.rawBytes = rawBytes;
+        existing.sizeBytes = rawBytes.byteLength;
+        existing.isBinaryData = forceBinary || existing.isBinaryData;
+        switchTabView(existing, existing.view || defaultView);
+        activateEditorTab(id);
+        return;
     }
-    const isText = forceText || (!forceBinary && isTextFile(path));
-    const byteLen = rawBytes ? rawBytes.byteLength : new TextEncoder().encode(text || '').byteLength;
-    // Container in editor-container-wrap
+
+    const byteLen = rawBytes.byteLength;
     const cont = document.createElement('div');
     cont.id = 'content-' + CSS.escape(id);
     cont.dataset.type = 'editor';
     cont.className = 'editor-container';
     cont.style.display = 'none';
 
+    const bar = document.createElement('div');
+    bar.className = 'editor-bar';
+    cont.appendChild(bar);
+
     const tabState = {
         id,
         path,
+        view: defaultView,
+        mediaKind,
+        isBinaryData: forceBinary,
+        contEl: cont,
+        barEl: bar,
+        editorPaneEl: null,
+        previewPaneEl: null,
+        binaryPaneEl: null,
         cm: null,
         textarea: null,
-        original: isText ? text : null,
+        original: (defaultView === 'text' || defaultView === 'code') ? text : null,
         wrapOverride: null,
         cursorListener: null,
         syntaxOverride: null,
         readOnly: readOnlyBinary,
         confirmBinarySave: readOnlyBinary,
         rawBytes,
-        sizeBytes: byteLen
+        sizeBytes: byteLen,
+        blobUrl: null,
+        naturalWidth: 0,
+        naturalHeight: 0,
+        zoomMode: 'fit',
+        zoomScale: 1,
+        allowHtmlScripts: false
     };
     editorTabs[id] = tabState;
 
-    // Bar
-    const bar = document.createElement('div');
-    bar.className = 'editor-bar';
-    bar.innerHTML = `<span class="editor-path">${esc(path)}</span><span class="editor-lang">${isText ? getLang(path) : 'Binary'}</span><span class="editor-status" id="estatus-${CSS.escape(id)}"></span>`;
-    let saveBtn = null;
-    if(isText){
-        saveBtn = document.createElement('button');
-        saveBtn.className = 'editor-save';
-        saveBtn.innerHTML = `${svgIcon('save', { size: 14 })}<span>Save</span>`;
-        if(readOnlyBinary){
-            saveBtn.disabled = true;
-            saveBtn.title = 'Read-only binary view — click Enable Editing to modify';
-        }
-        saveBtn.onclick = () => saveEditor(tabState.id, tabState.path);
-        bar.appendChild(saveBtn);
-    } else if(rawBytes){
-        const dlBtn = document.createElement('button');
-        dlBtn.className = 'editor-btn-secondary';
-        dlBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download</span>`;
-        dlBtn.title = 'Download file';
-        dlBtn.onclick = () => {
-            const savedName = triggerBytesDownload(tabState.rawBytes || rawBytes, basename(tabState.path));
-            showToast(`Downloaded ${savedName}`);
-        };
-        bar.appendChild(dlBtn);
-    }
-    cont.appendChild(bar);
-
-    if(isText && readOnlyBinary){
-        const banner = document.createElement('div');
-        banner.className = 'editor-readonly-banner';
-        banner.innerHTML = `<span>Opened binary / non-UTF-8 file as text (read-only). Saving may corrupt binary data.</span>`;
-        const unlockBtn = document.createElement('button');
-        unlockBtn.className = 'editor-btn-secondary';
-        unlockBtn.innerText = 'Enable Editing';
-        unlockBtn.onclick = () => {
-            tabState.readOnly = false;
-            tabState.confirmBinarySave = true;
-            if(tabState.cm) tabState.cm.setOption('readOnly', false);
-            if(tabState.textarea) tabState.textarea.readOnly = false;
-            if(saveBtn){
-                saveBtn.disabled = false;
-                saveBtn.title = 'Save file (confirmation required)';
-            }
-            banner.innerHTML = `<span>Editing enabled for binary/non-UTF-8 file. Save will ask for confirmation.</span>`;
-        };
-        banner.appendChild(unlockBtn);
-        cont.appendChild(banner);
-    }
-
-    let cmInstance = null, taInstance = null;
-    if(isText){
-        if(typeof CodeMirror !== 'undefined'){
-            try {
-                cmInstance = CodeMirror(cont, {
-                    value: text,
-                    mode: getCodeMirrorMode(path),
-                    theme: document.documentElement.getAttribute('data-theme') === 'light' ? 'default' : 'material-darker',
-                    lineNumbers: true,
-                    indentUnit: 4,
-                    tabSize: 4,
-                    indentWithTabs: true,
-                    lineWrapping: window.innerWidth <= 768,
-                    readOnly: readOnlyBinary
-                });
-                cmInstance.on('change', () => checkDirty(tabState.id));
-                const cursorListener = () => {
-                    if (activeEditorTab === tabState.id) updateCursorStatus();
-                };
-                cmInstance.on('cursorActivity', cursorListener);
-                cmInstance.on('focus', () => {
-                    setActiveContext('editor');
-                });
-                tabState.cm = cmInstance;
-                tabState.cursorListener = cursorListener;
-            } catch(cmErr){
-                console.warn('CodeMirror failed to initialize, falling back to textarea:', cmErr);
-                cmInstance = null;
-            }
-        }
-        if(!cmInstance){
-            taInstance = document.createElement('textarea');
-            taInstance.className = 'editor-textarea';
-            taInstance.spellcheck = false;
-            taInstance.value = text;
-            taInstance.readOnly = readOnlyBinary;
-            taInstance.addEventListener('keydown', e => {
-                if(e.key === 'Tab' && !taInstance.readOnly){
-                    e.preventDefault();
-                    const s = taInstance.selectionStart;
-                    taInstance.value = taInstance.value.substring(0, s) + '\t' + taInstance.value.substring(taInstance.selectionEnd);
-                    taInstance.selectionStart = taInstance.selectionEnd = s + 1;
-                }
-            });
-            taInstance.addEventListener('input', () => checkDirty(tabState.id));
-            taInstance.addEventListener('click', () => {
-                if (activeEditorTab === tabState.id) updateCursorStatus();
-            });
-            taInstance.addEventListener('keyup', () => {
-                if (activeEditorTab === tabState.id) updateCursorStatus();
-            });
-            taInstance.addEventListener('focus', () => {
-                setActiveContext('editor');
-            });
-            cont.appendChild(taInstance);
-            tabState.textarea = taInstance;
-        }
-    } else {
-        const bp = document.createElement('div');
-        bp.className = 'binary-preview';
-        const bpTitle = isBinaryFile(path) ? 'Binary file — preview not available' : 'Binary file — cannot preview';
-        bp.innerHTML = `<span class="bp-icon">${fileIcon(path)}</span><span class="bp-msg">${bpTitle}</span><span class="bp-msg" style="font-size:11px;color:var(--color-ink-3,#8b949e)">${fmtSize(byteLen)} · ${esc(path)}</span>`;
-
-        const bpActions = document.createElement('div');
-        bpActions.className = 'binary-preview-actions';
-
-        if(rawBytes){
-            const dlMainBtn = document.createElement('button');
-            dlMainBtn.className = 'editor-btn-secondary';
-            dlMainBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download (${fmtSize(byteLen)})</span>`;
-            dlMainBtn.onclick = () => {
-                const savedName = triggerBytesDownload(tabState.rawBytes || rawBytes, basename(tabState.path));
-                showToast(`Downloaded ${savedName}`);
-            };
-            bpActions.appendChild(dlMainBtn);
-        }
-
-        const openAnywayBtn = document.createElement('button');
-        openAnywayBtn.className = 'editor-btn-secondary';
-        openAnywayBtn.innerHTML = `${svgIcon('langText', { size: 14 })}<span>Open as Text Anyway</span>`;
-        openAnywayBtn.title = 'Force open this file in read-only text editor';
-        openAnywayBtn.onclick = async () => {
-            const bytesNow = tabState.rawBytes || rawBytes;
-            const lenNow = bytesNow ? bytesNow.byteLength : byteLen;
-            if(lenNow > 2 * 1024 * 1024){
-                const ok = await uiConfirm(`This file is large (${fmtSize(lenNow)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
-                if(!ok) return;
-            }
-            const decoded = bytesNow ? new TextDecoder().decode(bytesNow) : (text || '');
-            const targetPathNow = tabState.path;
-            if(!await closeEditorTab(tabState.id)) return;
-            openEditorTab(targetPathNow, decoded, { forceText: true, readOnlyBinary: true, rawBytes: bytesNow });
-        };
-        bpActions.appendChild(openAnywayBtn);
-        bp.appendChild(bpActions);
-
-        cont.appendChild(bp);
-    }
     const wrap = document.getElementById('editor-container-wrap') || document.getElementById('terminal-wrapper');
     wrap.appendChild(cont);
 
-    // Tab button in editor-tabs
     const c = document.createElement('div');
     c.id = 'tab-' + CSS.escape(id);
     c.className = 'tab-btn-container editor-tab';
@@ -1882,163 +2551,20 @@ function openEditorTab(path, text, opts = false){
     const parentEditorTabs = document.getElementById('editor-tabs');
     if(parentEditorTabs) parentEditorTabs.appendChild(c);
 
+    switchTabView(tabState, defaultView, { initialText: text, readOnlyBinary });
     activateEditorTab(id);
-    if(cmInstance){
-        requestAnimationFrame(() => { try { cmInstance.refresh(); } catch(e){} });
-        setTimeout(() => { try { cmInstance.refresh(); } catch(e){} }, 30);
-        setTimeout(() => { try { cmInstance.refresh(); } catch(e){} }, 120);
+    if(tabState.cm){
+        requestAnimationFrame(() => { try { tabState.cm.refresh(); } catch(e){} });
+        setTimeout(() => { try { tabState.cm.refresh(); } catch(e){} }, 30);
+        setTimeout(() => { try { tabState.cm.refresh(); } catch(e){} }, 120);
     }
 }
 
 function openImageTab(path, blobUrl, sizeBytes, rawBytes){
-    const id = 'file:' + path;
-    const isSvg = getFileExt(path) === 'svg';
-
-    if(editorTabs[id]){
-        if(editorTabs[id].blobUrl && editorTabs[id].blobUrl !== blobUrl){
-            try { URL.revokeObjectURL(editorTabs[id].blobUrl); } catch(e){}
-        }
-        editorTabs[id].blobUrl = blobUrl;
-        editorTabs[id].sizeBytes = sizeBytes;
-        editorTabs[id].rawBytes = rawBytes;
-        const imgEl = document.getElementById('img-el-' + CSS.escape(id));
-        if(imgEl) imgEl.src = blobUrl;
-        activateEditorTab(id);
-        return;
+    if(blobUrl){
+        try { URL.revokeObjectURL(blobUrl); } catch(e){}
     }
-
-    const tabState = { id, path, type: 'image', blobUrl, sizeBytes, rawBytes, cm: null, textarea: null, original: null, naturalWidth: 0, naturalHeight: 0 };
-    editorTabs[id] = tabState;
-
-    const cont = document.createElement('div');
-    cont.id = 'content-' + CSS.escape(id);
-    cont.dataset.type = 'image';
-    cont.className = 'editor-container image-preview-container';
-    cont.style.display = 'none';
-
-    const bar = document.createElement('div');
-    bar.className = 'editor-bar';
-    bar.innerHTML = `
-        <span class="editor-path">${esc(path)}</span>
-        <span class="editor-size">${fmtSize(sizeBytes)}</span>
-        <span class="image-dimensions" id="img-dim-${CSS.escape(id)}">Measuring...</span>
-    `;
-
-    const actions = document.createElement('div');
-    actions.className = 'image-bar-actions';
-
-    if(rawBytes){
-        const textBtn = document.createElement('button');
-        textBtn.className = 'editor-btn-secondary';
-        textBtn.innerHTML = `${svgIcon(isSvg ? 'palette' : 'langText', { size: 14 })}<span>${isSvg ? 'Edit as Code' : 'Open as Text'}</span>`;
-        textBtn.title = isSvg ? 'Edit SVG code in editor' : 'Open file in text editor';
-        textBtn.onclick = async () => {
-            const bytesNow = tabState.rawBytes || rawBytes;
-            if(bytesNow && bytesNow.byteLength > 2 * 1024 * 1024){
-                const ok = await uiConfirm(`This file is large (${fmtSize(bytesNow.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
-                if(!ok) return;
-            }
-            const txt = new TextDecoder().decode(bytesNow);
-            const targetPathNow = tabState.path;
-            if(!await closeEditorTab(tabState.id)) return;
-            openEditorTab(targetPathNow, txt, { forceText: true, readOnlyBinary: getFileExt(targetPathNow) !== 'svg', rawBytes: bytesNow });
-        };
-        actions.appendChild(textBtn);
-    }
-
-    const dlBtn = document.createElement('button');
-    dlBtn.className = 'editor-btn-secondary';
-    dlBtn.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download</span>`;
-    dlBtn.title = 'Download file';
-    dlBtn.onclick = () => {
-        const a = document.createElement('a');
-        a.href = tabState.blobUrl || blobUrl;
-        a.download = basename(tabState.path);
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-    };
-    actions.appendChild(dlBtn);
-    bar.appendChild(actions);
-    cont.appendChild(bar);
-
-    const viewport = document.createElement('div');
-    viewport.className = 'image-viewport';
-    const img = document.createElement('img');
-    img.id = 'img-el-' + CSS.escape(id);
-    img.className = 'image-preview-img';
-    img.alt = basename(path);
-    img.src = blobUrl;
-    img.onload = () => {
-        const dimEl = document.getElementById('img-dim-' + CSS.escape(tabState.id));
-        if(dimEl && img.naturalWidth) {
-            dimEl.innerText = `${img.naturalWidth} × ${img.naturalHeight} px`;
-        }
-        tabState.naturalWidth = img.naturalWidth;
-        tabState.naturalHeight = img.naturalHeight;
-        if(activeEditorTab === tabState.id && activeContext === 'media'){
-            updateMediaStatus(tabState);
-        }
-    };
-    img.onerror = () => {
-        img.style.display = 'none';
-        const dimEl = document.getElementById('img-dim-' + CSS.escape(tabState.id));
-        if(dimEl) dimEl.innerText = 'Image load failed';
-        if(tabState.rawBytes && !viewport.querySelector('.img-error-fallback')){
-            const fb = document.createElement('div');
-            fb.className = 'img-error-fallback';
-            fb.style.display = 'flex';
-            fb.style.flexDirection = 'column';
-            fb.style.alignItems = 'center';
-            fb.style.gap = '10px';
-            fb.style.padding = '20px';
-            fb.style.color = 'var(--color-ink-2)';
-            fb.innerHTML = `<span style="font-size:13px;opacity:0.8">Image failed to decode (may be plaintext or corrupted).</span>`;
-            const fbBtn = document.createElement('button');
-            fbBtn.className = 'editor-btn-secondary';
-            fbBtn.innerHTML = `${svgIcon('langText', { size: 14 })}<span>Open as Text Anyway</span>`;
-            fbBtn.onclick = async () => {
-                const bytesNow = tabState.rawBytes;
-                if(bytesNow && bytesNow.byteLength > 2 * 1024 * 1024){
-                    const ok = await uiConfirm(`This file is large (${fmtSize(bytesNow.byteLength)}). Opening it in CodeMirror may slow down or freeze your browser. Continue?`, { title: 'Large File Warning', okText: 'Open Anyway', danger: false });
-                    if(!ok) return;
-                }
-                const txt = new TextDecoder().decode(bytesNow);
-                const targetPathNow = tabState.path;
-                if(!await closeEditorTab(tabState.id)) return;
-                openEditorTab(targetPathNow, txt, { forceText: true, readOnlyBinary: true, rawBytes: bytesNow });
-            };
-            fb.appendChild(fbBtn);
-            viewport.appendChild(fb);
-        }
-        if(activeEditorTab === tabState.id && activeContext === 'media'){
-            updateMediaStatus(tabState);
-        }
-    };
-    viewport.appendChild(img);
-    cont.appendChild(viewport);
-
-    const wrap = document.getElementById('editor-container-wrap') || document.getElementById('terminal-wrapper');
-    wrap.appendChild(cont);
-
-    const c = document.createElement('div');
-    c.id = 'tab-' + CSS.escape(id);
-    c.className = 'tab-btn-container editor-tab';
-    c.onclick = () => activateEditorTab(tabState.id);
-    enableTabDrag(c);
-    const icon = document.createElement('span'); icon.className = 'tab-icon'; icon.innerHTML = fileIcon(path);
-    const content = document.createElement('div'); content.className = 'tab-btn-content';
-    const title = document.createElement('span'); title.className = 'tab-title-text'; title.innerText = basename(path);
-    content.appendChild(title);
-
-    const close = document.createElement('button'); close.className = 'tab-close-btn'; close.innerText = '×';
-    close.onclick = e => { e.stopPropagation(); closeEditorTab(tabState.id); };
-
-    c.appendChild(icon); c.appendChild(content); c.appendChild(close);
-    const parentEditorTabs = document.getElementById('editor-tabs');
-    if(parentEditorTabs) parentEditorTabs.appendChild(c);
-
-    activateEditorTab(id);
+    return openEditorTab(path, '', { rawBytes, sizeBytes, view: 'preview', forceBinary: getFileExt(path) !== 'svg' });
 }
 
 async function closeEditorTab(id, force = false){
@@ -2047,7 +2573,7 @@ async function closeEditorTab(id, force = false){
         if(!force && isEditorDirty(et) && !await uiConfirm('File has unsaved changes. Close anyway?', {title: 'Unsaved Changes', okText: 'Close', danger: true})){
             return false;
         }
-        if(et.type === 'image' && et.blobUrl){
+        if(et.blobUrl){
             try { URL.revokeObjectURL(et.blobUrl); } catch(e){}
         }
         if(et.cm){
@@ -2226,9 +2752,6 @@ function retargetEditorTabPath(oldPath, newPath){
             cont.id = 'content-' + CSS.escape(newId);
             const pathEl = cont.querySelector('.editor-path');
             if(pathEl) pathEl.innerText = updatedPath;
-            const langEl = cont.querySelector('.editor-lang');
-            if(langEl && (et.cm || et.textarea)) langEl.innerText = getLang(updatedPath);
-            if(et.cm && !et.syntaxOverride) et.cm.setOption('mode', getCodeMirrorMode(updatedPath));
             const statusEl = document.getElementById('estatus-' + CSS.escape(oldId));
             if(statusEl) statusEl.id = 'estatus-' + CSS.escape(newId);
             const imgEl = document.getElementById('img-el-' + CSS.escape(oldId));
@@ -2238,6 +2761,9 @@ function retargetEditorTabPath(oldPath, newPath){
             }
             const dimEl = document.getElementById('img-dim-' + CSS.escape(oldId));
             if(dimEl) dimEl.id = 'img-dim-' + CSS.escape(newId);
+            et.mediaKind = getMediaKind(updatedPath);
+            if(et.cm && !et.syntaxOverride) et.cm.setOption('mode', getCodeMirrorMode(updatedPath));
+            renderTabBar(et);
         }
         if(activeEditorTab === oldId) activeEditorTab = newId;
         if(pendingEditorPath && normalizeDisplayPath(pendingEditorPath) === curPath) pendingEditorPath = updatedPath;
@@ -2281,19 +2807,15 @@ function renderFileList(path,files){
     const list=document.getElementById('fe-list');list.innerHTML='';
     if(!isFilesystemRoot(normPath)){
         const parentPath = normalizeDisplayPath(normPath.endsWith('/') ? (normPath + '..') : (normPath + '/..'));
-        list.appendChild(mkItem(svgIcon('folder', { size: 18 }),'..','',parentPath,true,()=>requestDir(parentPath),{actions:false}));
+        list.appendChild(mkItem(svgIcon('folder', { size: 18 }),'..','',parentPath,true,()=>requestDir(parentPath),{actions:false,isParent:true}));
     }
     if(!files||!files.length){list.appendChild(Object.assign(document.createElement('div'),{className:'fe-empty',innerText:'Empty directory'}));return;}
     files.forEach(f=>{
         const fp=(normPath.endsWith('/')?normPath:normPath+'/')+f.name;
         if(f.is_dir){list.appendChild(mkItem(svgIcon('folder', { size: 18 }),f.name,'',fp,true,()=>requestDir(fp)));}
         else{list.appendChild(mkItem(fileIcon(f.name, { size: 18 }),f.name,fmtSize(f.size),fp,false,()=>{
-            _log.info('Open file',{path:fp,isImage:isImageFile(fp),isText:isTextFile(fp)});
-            if(isImageFile(fp)){
-                openImageForView(fp);
-            } else {
-                openFileForEdit(fp);
-            }
+            _log.info('Open file',{path:fp,mediaKind:getMediaKind(fp),isText:isTextFile(fp)});
+            openFileWithView(fp, getDefaultView(fp, isBinaryFile(fp)));
         }));}
     });
 }
@@ -2315,30 +2837,173 @@ function downloadFile(path,name,e){
     pendingEditorPath=path;
     pendingDownload=true;
     pendingDownloadName=name||basename(path);
+    pendingOpenView=null;
     showToast(`Downloading ${pendingDownloadName}...`);
     sendJson({type:'control',action:'req_read_file',path,transfer_id:currentTransferId});
 }
 
-function openImageForView(path){
-    if(!beginFileOp('open', path))return;
+function openFileWithView(path, view){
+    if(view==='download'){
+        downloadFile(path, basename(path));
+        return;
+    }
+    const norm = normalizeDisplayPath(path);
+    const id = 'file:' + norm;
+    if(editorTabs[id] && view){
+        switchTabView(editorTabs[id], view);
+        activateEditorTab(id);
+        return;
+    }
+    if(!beginFileOp('open', norm))return;
     currentTransferId=newTransferId();
-    pendingEditorPath=path;
+    pendingEditorPath=norm;
     pendingDownload=false;
     pendingDownloadName=null;
-    sendJson({type:'control',action:'req_read_file',path,transfer_id:currentTransferId});
+    pendingOpenView=view||null;
+    sendJson({type:'control',action:'req_read_file',path:norm,transfer_id:currentTransferId});
+}
+
+function openImageForView(path){
+    openFileWithView(path, 'preview');
 }
 
 function openFileForEdit(path){
-    if(!beginFileOp('open', path))return;
-    currentTransferId=newTransferId();
-    pendingEditorPath=path;
-    pendingDownload=false;
-    pendingDownloadName=null;
-    sendJson({type:'control',action:'req_read_file',path,transfer_id:currentTransferId});
+    openFileWithView(path, null);
+}
+
+let activeContextMenuEl = null;
+function closeExplorerContextMenu(){
+    if(activeContextMenuEl){
+        activeContextMenuEl.remove();
+        activeContextMenuEl = null;
+    }
+}
+
+function findExplorerRowByPath(path){
+    const norm = normalizeDisplayPath(path);
+    const items = document.querySelectorAll('#fe-list .fe-item');
+    for(const it of items){
+        if(it.dataset && it.dataset.path === norm) return it;
+    }
+    return null;
+}
+
+function addContextMenuItem(menu, label, onclick, opts){
+    const btn = document.createElement('button');
+    btn.className = 'fe-ctx-item' + (opts && opts.danger ? ' danger' : '');
+    btn.type = 'button';
+    btn.innerText = label;
+    btn.onclick = e => {
+        e.stopPropagation();
+        closeExplorerContextMenu();
+        onclick();
+    };
+    menu.appendChild(btn);
+    return btn;
+}
+
+function openExplorerContextMenu(x, y, meta){
+    closeExplorerContextMenu();
+    const menu = document.createElement('div');
+    menu.id = 'fe-context-menu';
+    menu.className = 'fe-context-menu';
+
+    if(meta.isParent){
+        addContextMenuItem(menu, 'Open', () => requestDir(meta.path));
+    } else if(meta.isDir){
+        addContextMenuItem(menu, 'Open', () => requestDir(meta.path));
+        addContextMenuItem(menu, 'Rename', () => {
+            const row = findExplorerRowByPath(meta.path);
+            const nameEl = row && row.querySelector('.fe-name');
+            if(row && nameEl) startInlineRename(row, nameEl, meta.path, meta.name);
+        });
+        addContextMenuItem(menu, 'Delete', () => {
+            const row = findExplorerRowByPath(meta.path);
+            if(row) startInlineDelete(row, meta.path, meta.name, true);
+        }, { danger: true });
+        addContextMenuItem(menu, 'Copy Path', () => {
+            copyToClip(meta.path);
+            showToast('Copied path');
+        });
+    } else {
+        const defView = getDefaultView(meta.path, isBinaryFile(meta.path));
+        addContextMenuItem(menu, 'Open', () => openFileWithView(meta.path, defView));
+
+        // Open With expandable submenu
+        const viewers = getApplicableViewers(meta.path, isBinaryFile(meta.path));
+        const subWrap = document.createElement('div');
+        subWrap.className = 'fe-ctx-subwrap';
+        const subTrigger = document.createElement('button');
+        subTrigger.type = 'button';
+        subTrigger.className = 'fe-ctx-item fe-ctx-has-sub';
+        subTrigger.innerHTML = `<span>Open With</span><span class="fe-ctx-arrow">▸</span>`;
+        const subMenu = document.createElement('div');
+        subMenu.className = 'fe-ctx-submenu';
+        viewers.forEach(v => {
+            const vBtn = document.createElement('button');
+            vBtn.type = 'button';
+            vBtn.className = 'fe-ctx-item' + (v.id === defView ? ' is-default' : '');
+            vBtn.innerHTML = `<span>${esc(v.label)}</span>${v.id === defView ? '<span class="fe-ctx-check">✓</span>' : ''}`;
+            vBtn.onclick = e => {
+                e.stopPropagation();
+                closeExplorerContextMenu();
+                if(v.id !== 'download') saveViewPref(meta.path, v.id);
+                openFileWithView(meta.path, v.id);
+            };
+            subMenu.appendChild(vBtn);
+        });
+        subTrigger.onclick = e => {
+            e.stopPropagation();
+            subWrap.classList.toggle('open');
+        };
+        subWrap.appendChild(subTrigger);
+        subWrap.appendChild(subMenu);
+        menu.appendChild(subWrap);
+
+        addContextMenuItem(menu, 'Download', () => downloadFile(meta.path, meta.name));
+        addContextMenuItem(menu, 'Rename', () => {
+            const row = findExplorerRowByPath(meta.path);
+            const nameEl = row && row.querySelector('.fe-name');
+            if(row && nameEl) startInlineRename(row, nameEl, meta.path, meta.name);
+        });
+        addContextMenuItem(menu, 'Delete', () => {
+            const row = findExplorerRowByPath(meta.path);
+            if(row) startInlineDelete(row, meta.path, meta.name, false);
+        }, { danger: true });
+        addContextMenuItem(menu, 'Copy Path', () => {
+            copyToClip(meta.path);
+            showToast('Copied path');
+        });
+    }
+
+    document.body.appendChild(menu);
+    activeContextMenuEl = menu;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const mw = (menu.offsetWidth || 180);
+    const mh = (menu.offsetHeight || 220);
+    const left = Math.max(8, Math.min(x, vw - mw - 8));
+    const top = Math.max(8, Math.min(y, vh - mh - 8));
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+}
+
+if(typeof document !== 'undefined' && document.addEventListener){
+    document.addEventListener('click', e => {
+        if(activeContextMenuEl && !activeContextMenuEl.contains(e.target)){
+            closeExplorerContextMenu();
+        }
+    });
+    document.addEventListener('keydown', e => {
+        if(e.key === 'Escape' && activeContextMenuEl){
+            closeExplorerContextMenu();
+        }
+    });
 }
 
 function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
     const showActions=!(opts&&opts.actions===false);
+    const isParent=Boolean(opts&&opts.isParent);
     const item=document.createElement('div');item.className='fe-item'+(isDir?' is-dir':'');
     item.dataset.path=normalizeDisplayPath(fullPath);
     const iconEl=document.createElement('span');iconEl.className='fe-icon';iconEl.innerHTML=icon;
@@ -2359,9 +3024,22 @@ function mkItem(icon,name,size,fullPath,isDir,onclick,opts){
         // Delete
         const delBtn=document.createElement('button');delBtn.innerHTML=svgIcon('trash', { size: 13 });delBtn.title='Delete';delBtn.className='fe-delete';
         delBtn.onclick=e=>{e.stopPropagation();startInlineDelete(item,fullPath,name,isDir);};
-        aDiv.appendChild(renBtn);aDiv.appendChild(delBtn);
+        // More menu trigger (touch & keyboard accessible)
+        const moreBtn=document.createElement('button');moreBtn.innerText='⋯';moreBtn.title='More actions / Open With';moreBtn.className='fe-more-btn';
+        moreBtn.setAttribute('aria-label','More actions');
+        moreBtn.onclick=e=>{
+            e.stopPropagation();
+            const r=moreBtn.getBoundingClientRect?moreBtn.getBoundingClientRect():{right:120,bottom:120};
+            openExplorerContextMenu(r.right-160, r.bottom+4, {path:fullPath,name,isDir,isParent:false});
+        };
+        aDiv.appendChild(renBtn);aDiv.appendChild(delBtn);aDiv.appendChild(moreBtn);
         item.appendChild(aDiv);
     }
+    item.oncontextmenu=e=>{
+        e.preventDefault();
+        e.stopPropagation();
+        openExplorerContextMenu(e.clientX, e.clientY, {path:fullPath,name,isDir,isParent});
+    };
     item.onclick=onclick;return item;
 }
 
@@ -3335,7 +4013,7 @@ window.addEventListener('DOMContentLoaded',async()=>{
     if (ecWrap) {
         ecWrap.addEventListener('click', () => {
             if (activeEditorTab && editorTabs[activeEditorTab]) {
-                setActiveContext(editorTabs[activeEditorTab].type === 'image' ? 'media' : 'editor');
+                setActiveContext(isMediaViewTab(editorTabs[activeEditorTab]) ? 'media' : 'editor');
             }
         });
     }
@@ -3871,7 +4549,7 @@ function toggleWebPreview(force) {
     } else {
         if (activeContext === 'preview') {
             if (activeEditorTab && editorTabs[activeEditorTab]) {
-                setActiveContext(editorTabs[activeEditorTab].type === 'image' ? 'media' : 'editor');
+                setActiveContext(isMediaViewTab(editorTabs[activeEditorTab]) ? 'media' : 'editor');
             } else if (activeTerminalTab) {
                 setActiveContext('terminal');
             } else {
