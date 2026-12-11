@@ -1540,24 +1540,150 @@ func createTab(id byte, ws *SafeConn) {
 	createTabWithTitle(id, ws, fmt.Sprintf("Terminal %d", id), false)
 }
 
-func createTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) {
-	defer releaseTabID(id)
-	tab, err := startPlatformTabWithTitle(id, ws, title, isAI)
-	if err != nil || tab == nil {
+const (
+	tabStreamCoalesceWindow   = 16 * time.Millisecond
+	tabStreamCoalesceMaxBytes = 32 * 1024
+)
+
+// byteCoalescer batches rapid consecutive byte chunks into fewer encrypted
+// WebSocket frames (up to maxBytes or window duration) while flushing
+// remaining bytes synchronously on Close.
+type byteCoalescer struct {
+	window   time.Duration
+	maxBytes int
+	emit     func([]byte)
+
+	mu     sync.Mutex
+	buf    []byte
+	closed bool
+	wake   chan struct{}
+	done   chan struct{}
+}
+
+func newByteCoalescer(window time.Duration, maxBytes int, emit func([]byte)) *byteCoalescer {
+	if window <= 0 {
+		window = tabStreamCoalesceWindow
+	}
+	if maxBytes <= 0 {
+		maxBytes = tabStreamCoalesceMaxBytes
+	}
+	c := &byteCoalescer{
+		window:   window,
+		maxBytes: maxBytes,
+		emit:     emit,
+		wake:     make(chan struct{}, 1),
+		done:     make(chan struct{}),
+	}
+	go c.run()
+	return c
+}
+
+func (c *byteCoalescer) Push(p []byte) {
+	if len(p) == 0 {
 		return
 	}
-
-	tab.Title = title
-	tab.IsAI = isAI
-	if isAI {
-		tab.AIProcessDone = make(chan struct{})
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
 	}
+	c.buf = append(c.buf, p...)
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
 
-	tabsMu.Lock()
-	tabs[id] = tab
-	tabsMu.Unlock()
+func (c *byteCoalescer) Close() {
+	c.mu.Lock()
+	already := c.closed
+	c.closed = true
+	c.mu.Unlock()
+	if !already {
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
+	}
+	<-c.done
+}
 
+func (c *byteCoalescer) run() {
+	defer close(c.done)
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
+	flush := func() bool {
+		c.mu.Lock()
+		chunk := c.buf
+		c.buf = nil
+		closed := c.closed
+		c.mu.Unlock()
+		for len(chunk) > 0 {
+			n := len(chunk)
+			if n > c.maxBytes {
+				n = c.maxBytes
+			}
+			c.emit(chunk[:n])
+			chunk = chunk[n:]
+		}
+		return closed
+	}
+	for {
+		c.mu.Lock()
+		bufLen := len(c.buf)
+		closed := c.closed
+		c.mu.Unlock()
+
+		if closed || bufLen >= c.maxBytes {
+			stopTimer()
+			if flush() {
+				return
+			}
+			continue
+		}
+		if bufLen > 0 && timer == nil {
+			timer = time.NewTimer(c.window)
+			timerCh = timer.C
+		}
+		select {
+		case <-c.wake:
+		case <-timerCh:
+			stopTimer()
+			if flush() {
+				return
+			}
+		}
+	}
+}
+
+func streamTabOutput(id byte, tab *TabSession, onExit func()) {
 	go func() {
+		if onExit != nil {
+			defer onExit()
+		}
+		coalescer := newByteCoalescer(tabStreamCoalesceWindow, tabStreamCoalesceMaxBytes, func(chunk []byte) {
+			payload, err := encryptBinary(dirToViewer, id, chunk)
+			if err != nil {
+				return
+			}
+			if c := getHostConn(); c != nil {
+				_ = c.WriteMessage(websocket.BinaryMessage, payload)
+			}
+		})
+
 		buf := make([]byte, 4096)
 		for {
 			n, err := tab.ReadCloser.Read(buf)
@@ -1588,20 +1714,35 @@ func createTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) {
 				}
 			}
 
-			payload, err := encryptBinary(dirToViewer, id, data)
-			if err == nil {
-				c := getHostConn()
-				if c != nil {
-					_ = c.WriteMessage(websocket.BinaryMessage, payload)
-				}
-			}
+			coalescer.Push(data)
 		}
+		coalescer.Close()
 		tab.waitCmd()
 		if tab.IsAI {
 			tab.notifyAIDone()
 		}
 		tab.Close()
 	}()
+}
+
+func createTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) {
+	defer releaseTabID(id)
+	tab, err := startPlatformTabWithTitle(id, ws, title, isAI)
+	if err != nil || tab == nil {
+		return
+	}
+
+	tab.Title = title
+	tab.IsAI = isAI
+	if isAI {
+		tab.AIProcessDone = make(chan struct{})
+	}
+
+	tabsMu.Lock()
+	tabs[id] = tab
+	tabsMu.Unlock()
+
+	streamTabOutput(id, tab, nil)
 }
 
 func runWithPipes(id byte, c *exec.Cmd, ws *SafeConn) {
@@ -1646,53 +1787,7 @@ func runWithPipesWithTitle(id byte, c *exec.Cmd, ws *SafeConn, title string, isA
 	tabs[id] = tab
 	tabsMu.Unlock()
 
-	// Goroutine to read from merged output and stream to WS
-	go func() {
-		defer pw.Close()
-		buf := make([]byte, 4096)
-		for {
-			n, err := tab.ReadCloser.Read(buf)
-			if err != nil {
-				break
-			}
-			data := buf[:n]
-
-			tab.Mutex.Lock()
-			tab.Buffer = append(tab.Buffer, data...)
-			if bufLimit := getMaxBufferSize(); len(tab.Buffer) > bufLimit {
-				tab.Buffer = tab.Buffer[len(tab.Buffer)-bufLimit:]
-			}
-			tab.Mutex.Unlock()
-
-			if tab.IsAI {
-				tab.AIListenerMu.Lock()
-				listener := tab.AIListener
-				doneChan := tab.AIDoneChan
-				tab.AIListenerMu.Unlock()
-
-				if listener != nil {
-					select {
-					case listener <- append([]byte(nil), data...):
-					case <-doneChan:
-					case <-tab.AIProcessDone:
-					}
-				}
-			}
-
-			payload, err := encryptBinary(dirToViewer, id, data)
-			if err == nil {
-				c := getHostConn()
-				if c != nil {
-					_ = c.WriteMessage(websocket.BinaryMessage, payload)
-				}
-			}
-		}
-		tab.waitCmd()
-		if tab.IsAI {
-			tab.notifyAIDone()
-		}
-		tab.Close()
-	}()
+	streamTabOutput(id, tab, func() { _ = pw.Close() })
 }
 
 // ===== EXTENDED FILE MANAGER HANDLERS =====

@@ -104,7 +104,7 @@ const (
 	// --max-buffer is 0, instead of accepting frames of unbounded size.
 	relayDefaultMaxBufferMB = 256
 	relayPreAuthReadLimit   = 64 * 1024
-	relayWriteQueueDepth    = 256
+	relayWriteQueueDepth    = 1024
 	relayWriteTimeout       = 15 * time.Second
 )
 

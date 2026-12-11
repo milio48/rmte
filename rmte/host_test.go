@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -733,5 +734,83 @@ func TestStopByTargetErrorsOnMissingPIDAndWorksAcrossCwd(t *testing.T) {
 	globalPidPath := filepath.Join(os.TempDir(), fmt.Sprintf("rmte-%s.pid", fakeSession))
 	if _, statErr := os.Stat(globalPidPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected stale global PID file %s to be removed", globalPidPath)
+	}
+}
+
+func TestByteCoalescerMergesRapidChunks(t *testing.T) {
+	var mu sync.Mutex
+	var frames [][]byte
+	var combined []byte
+	c := newByteCoalescer(25*time.Millisecond, 32*1024, func(chunk []byte) {
+		mu.Lock()
+		frames = append(frames, append([]byte(nil), chunk...))
+		combined = append(combined, chunk...)
+		mu.Unlock()
+	})
+
+	var expected strings.Builder
+	for i := 0; i < 200; i++ {
+		line := fmt.Sprintf("line-%d\n", i)
+		expected.WriteString(line)
+		c.Push([]byte(line))
+	}
+	c.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if string(combined) != expected.String() {
+		t.Fatalf("combined output mismatch: got %d bytes, want %d", len(combined), expected.Len())
+	}
+	if len(frames) >= 200 {
+		t.Fatalf("expected rapid pushes to coalesce into far fewer frames, got %d frames", len(frames))
+	}
+}
+
+func TestByteCoalescerFlushesMaxBytesImmediately(t *testing.T) {
+	done := make(chan []byte, 4)
+	c := newByteCoalescer(5*time.Second, 64, func(chunk []byte) {
+		done <- append([]byte(nil), chunk...)
+	})
+	defer c.Close()
+
+	payload := strings.Repeat("A", 130) // 130 >= 64 -> flushes 64 + 64 without waiting 5s
+	start := time.Now()
+	c.Push([]byte(payload))
+
+	var got []byte
+	for len(got) < 128 {
+		select {
+		case ch := <-done:
+			if len(ch) > 64 {
+				t.Fatalf("expected chunk <= maxBytes (64), got %d", len(ch))
+			}
+			got = append(got, ch...)
+		case <-time.After(time.Second):
+			t.Fatalf("expected immediate flush when reaching maxBytes, waited too long")
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected immediate maxBytes flush, took %v", elapsed)
+	}
+}
+
+func TestByteCoalescerCloseFlushesRemainder(t *testing.T) {
+	var mu sync.Mutex
+	var got []byte
+	c := newByteCoalescer(5*time.Second, 1024, func(chunk []byte) {
+		mu.Lock()
+		got = append(got, chunk...)
+		mu.Unlock()
+	})
+	c.Push([]byte("tail"))
+	start := time.Now()
+	c.Close()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected Close to flush immediately without waiting for timer, took %v", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if string(got) != "tail" {
+		t.Fatalf("expected flushed tail 'tail', got %q", string(got))
 	}
 }
