@@ -473,7 +473,7 @@ func TestPrepareSaveTTLExpirationDeletesPendingSave(t *testing.T) {
 }
 
 func TestHandleReqDirWithID(t *testing.T) {
-	workDir := t.TempDir()
+	workDir := newCanonicalTempDir(t)
 	subDir := filepath.Join(workDir, "a")
 	if err := os.MkdirAll(subDir, 0755); err != nil {
 		t.Fatal(err)
