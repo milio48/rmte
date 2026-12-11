@@ -55,7 +55,9 @@ body {
 .setup-split {
     display: flex;
     width: min(960px, 94vw);
-    height: min(580px, 90vh);
+    max-height: min(620px, 92vh);
+    max-height: min(620px, 92dvh);
+    min-height: min(500px, 90vh);
     border-radius: var(--radius-xl);
     overflow: hidden;
     border: 1px solid var(--color-border);
@@ -279,14 +281,21 @@ body {
 
 /* ── Mobile: stack the split ── */
 @media (max-width: 680px) {
+    #setup {
+        overflow-y: auto;
+        align-items: flex-start;
+    }
     .setup-split {
         flex-direction: column;
         width: 100%;
         max-width: 100%;
-        height: 100vh;
-        height: 100dvh;
+        height: auto;
+        min-height: 100vh;
+        min-height: 100dvh;
+        max-height: none;
         border-radius: 0;
         border: none;
+        overflow: visible;
     }
     .setup-brand {
         flex: 0 0 auto;
@@ -2471,8 +2480,6 @@ kbd {
 .image-viewport {
     flex: 1;
     display: flex;
-    align-items: center;
-    justify-content: center;
     padding: var(--space-md);
     overflow: auto;
     /* Transparent image checkerboard */
@@ -2487,6 +2494,7 @@ kbd {
 }
 
 .image-preview-img {
+    margin: auto;
     max-width: 100%;
     max-height: 100%;
     object-fit: contain;
@@ -3443,7 +3451,7 @@ kbd {
     }
     #status-bar {
         gap: var(--space-xs);
-        padding: 0 var(--space-xs);
+        padding: 0 max(var(--space-xs), env(safe-area-inset-right)) env(safe-area-inset-bottom) max(var(--space-xs), env(safe-area-inset-left));
     }
 }
 

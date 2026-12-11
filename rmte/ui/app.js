@@ -981,6 +981,9 @@ function detectBinaryPayload(bytes){
     if(!bytes || bytes.byteLength === 0) return { isBinary: false, text: '' };
     try {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        if(text.indexOf('\u0000') !== -1){
+            return { isBinary: true, reason: 'NUL byte' };
+        }
         return { isBinary: false, text };
     } catch(e) {
         return { isBinary: true, reason: 'invalid UTF-8' };
@@ -1524,7 +1527,10 @@ async function onJson(msg) {
                         const seenCounts = new Map();
                         existing.forEach(el => {
                             const mid = el.dataset && el.dataset.chatId;
-                            if(mid) existingIds.add(mid);
+                            if(mid){
+                                existingIds.add(mid);
+                                return;
+                            }
                             let key = el.dataset && el.dataset.chatKey;
                             if(!key){
                                 const s = el.querySelector('.chat-msg-sender')?.innerText || '';
@@ -1536,7 +1542,12 @@ async function onJson(msg) {
                         });
                         const liveAnchor = existing.find(el => !(el.dataset && el.dataset.preReconnect === '1')) || null;
                         history.forEach(m => {
-                            if(m.id && existingIds.has(m.id)) return;
+                            if(m.id){
+                                if(existingIds.has(m.id)) return;
+                                existingIds.add(m.id);
+                                appendChat(m.sender, m.message, m.time, {beforeEl:liveAnchor,quiet:!isReconnectReplay,id:m.id,viewerId:m.viewer_id});
+                                return;
+                            }
                             const key = `${m.time||''}|${m.sender||''}|${m.message||''}`;
                             const cnt = seenCounts.get(key) || 0;
                             if(cnt > 0){
@@ -2435,6 +2446,9 @@ function ensureEditorPaneForTab(tabState, initialText, readOnlyBinary){
         pane.appendChild(taInstance);
         tabState.textarea = taInstance;
     }
+    // Sync baseline after editor mount so CRLF normalization in CodeMirror/textarea never triggers false dirty state.
+    tabState.original = cmInstance ? cmInstance.getValue() : (taInstance ? taInstance.value : text);
+    checkDirty(tabState.id);
 }
 
 function applyImageZoom(tabState, imgEl){
@@ -2561,28 +2575,41 @@ function renderPreviewPaneForTab(tabState){
         return;
     }
 
-    if(mk === 'audio'){
+    if(mk === 'audio' || mk === 'video'){
         const url = ensureBlobUrlForTab(tabState, tabState.rawBytes, getMediaMime(tabState.path));
         const wrap = document.createElement('div');
-        wrap.className = 'media-player-card';
-        wrap.innerHTML = `<div class="media-player-icon">${fileIcon(tabState.path, { size: 36 })}</div><div class="media-player-title">${esc(basename(tabState.path))}</div><div class="media-player-meta">${fmtSize(tabState.sizeBytes || 0)}</div>`;
-        const audio = document.createElement('audio');
-        audio.controls = true;
-        audio.src = url || '';
-        wrap.appendChild(audio);
-        pane.appendChild(wrap);
-        return;
-    }
-
-    if(mk === 'video'){
-        const url = ensureBlobUrlForTab(tabState, tabState.rawBytes, getMediaMime(tabState.path));
-        const wrap = document.createElement('div');
-        wrap.className = 'media-player-card is-video';
-        const video = document.createElement('video');
-        video.controls = true;
-        video.playsInline = true;
-        video.src = url || '';
-        wrap.appendChild(video);
+        wrap.className = 'media-player-card' + (mk === 'video' ? ' is-video' : '');
+        if(mk === 'audio'){
+            wrap.innerHTML = `<div class="media-player-icon">${fileIcon(tabState.path, { size: 36 })}</div><div class="media-player-title">${esc(basename(tabState.path))}</div><div class="media-player-meta">${fmtSize(tabState.sizeBytes || 0)}</div>`;
+        }
+        const mediaEl = document.createElement(mk);
+        mediaEl.controls = true;
+        if(mk === 'video') mediaEl.playsInline = true;
+        mediaEl.src = url || '';
+        mediaEl.onerror = () => {
+            if(wrap.querySelector('.img-error-fallback')) return;
+            mediaEl.style.display = 'none';
+            const fb = document.createElement('div');
+            fb.className = 'img-error-fallback';
+            fb.innerHTML = `<span>Format may not be supported for inline ${mk} playback in this browser.</span>`;
+            const act = document.createElement('div');
+            act.className = 'binary-preview-actions';
+            if(tabState.rawBytes){
+                const dl = document.createElement('button');
+                dl.className = 'editor-btn-secondary';
+                dl.innerHTML = `${svgIcon('download', { size: 14 })}<span>Download</span>`;
+                dl.onclick = () => downloadTabRawBytes(tabState);
+                act.appendChild(dl);
+            }
+            const hex = document.createElement('button');
+            hex.className = 'editor-btn-secondary';
+            hex.innerText = 'Hex / Binary';
+            hex.onclick = () => switchTabView(tabState, 'binary');
+            act.appendChild(hex);
+            fb.appendChild(act);
+            wrap.appendChild(fb);
+        };
+        wrap.appendChild(mediaEl);
         pane.appendChild(wrap);
     }
 }
@@ -2759,14 +2786,16 @@ function renderTabBar(tabState){
         actions.appendChild(scriptBtn);
     }
 
-    if(isMedia && mk === 'pdf' && tabState.blobUrl){
-        const extLink = document.createElement('a');
+    if(isMedia && mk === 'pdf' && tabState.rawBytes){
+        const extLink = document.createElement('button');
+        extLink.type = 'button';
         extLink.className = 'editor-btn-secondary';
-        extLink.href = tabState.blobUrl;
-        extLink.target = '_blank';
-        extLink.rel = 'noopener noreferrer';
         extLink.innerText = 'Open Tab';
         extLink.title = 'Open PDF in a new browser tab';
+        extLink.onclick = () => {
+            const extUrl = URL.createObjectURL(new Blob([tabState.rawBytes], { type: 'application/pdf' }));
+            window.open(extUrl, '_blank', 'noopener,noreferrer');
+        };
         actions.appendChild(extLink);
     }
 
@@ -2854,7 +2883,7 @@ function openEditorTab(path, text, opts = false){
             } else if(existing.textarea){
                 existing.textarea.value = text;
             }
-            existing.original = text;
+            existing.original = getEditorValue(existing);
             existing.rawBytes = rawBytes;
             existing.sizeBytes = rawBytes.byteLength;
             existing.isBinaryData = forceBinary;
@@ -3055,7 +3084,12 @@ function toggleFileManager(force){
     if(resizer)resizer.style.display=(!isMobile && fileManagerOpen)?'block':'none';
     const b=document.getElementById('toggle-files-btn');
     if(b)b.classList.toggle('active',fileManagerOpen);
-    if(fileManagerOpen)requestDir(currentFilePath);
+    if(fileManagerOpen){
+        requestDir(currentFilePath);
+        if(typeof requestAnimationFrame === 'function'){
+            requestAnimationFrame(() => updateBreadcrumbOverflow(document.getElementById('fe-breadcrumb')));
+        }
+    }
     saveLayoutState();
     updateDrawerBackdrop();
     setTimeout(refitActive,100);
@@ -3136,7 +3170,12 @@ function requestDir(p){
     const requestId = 'dir-' + seq + '-' + Math.random().toString(36).slice(2, 6);
     activeDirRequest = { seq, requestId, prevPath, requestedPath: rawPath, normPath };
     const list = document.getElementById('fe-list');
-    if(list) list.classList.add('fe-loading');
+    if(list){
+        list.classList.add('fe-loading');
+        if(list.children.length === 0){
+            list.innerHTML='<div class="fe-empty fe-loading-msg">Loading directory...</div>';
+        }
+    }
     dirLoadingTimer = setTimeout(() => {
         if(!activeDirRequest || activeDirRequest.seq !== seq) return;
         clearDirLoadingState('Directory listing timed out', true);
@@ -3178,7 +3217,13 @@ function moveEditorTabDomAndKey(oldId, newId, displayPath){
         if(dimEl) dimEl.id = 'img-dim-' + CSS.escape(newId);
         et.mediaKind = getMediaKind(displayPath);
         if(et.cm && !et.syntaxOverride) et.cm.setOption('mode', getCodeMirrorMode(displayPath));
-        renderTabBar(et);
+        const validViews = getApplicableViewers(displayPath, et.isBinaryData).map(v => v.id);
+        if(!validViews.includes(et.view) && !isEditorDirty(et)){
+            const nextView = getDefaultView(displayPath, et.isBinaryData);
+            switchTabView(et, nextView);
+        } else {
+            renderTabBar(et);
+        }
     }
     if(activeEditorTab === oldId) activeEditorTab = newId;
     const curPath = normalizeDisplayPath(oldPath);
@@ -3419,8 +3464,8 @@ function openExplorerContextMenu(x, y, meta){
         const defView = getDefaultView(meta.path, isBinaryFile(meta.path));
         addContextMenuItem(menu, 'Open', () => openFileWithView(meta.path, defView, meta.sizeBytes));
 
-        // Open With expandable submenu
-        const viewers = getApplicableViewers(meta.path, isBinaryFile(meta.path));
+        // Open With expandable submenu (Download has its own top-level menu item below)
+        const viewers = getApplicableViewers(meta.path, isBinaryFile(meta.path)).filter(v => v.id !== 'download');
         const subWrap = document.createElement('div');
         subWrap.className = 'fe-ctx-subwrap';
         const subTrigger = document.createElement('button');
@@ -3937,10 +3982,17 @@ function pumpConfirmQueue(){
     ok.textContent=opts.okText||'Confirm';
     cancel.textContent=opts.cancelText||'Cancel';
     ok.classList.toggle('danger',!!opts.danger);
+    ok.disabled = true;
+    cancel.disabled = true;
     modal.style.display='flex';
     modal.addEventListener('keydown', handleConfirmTrap);
-    const focusTarget = opts.danger ? cancel : ok;
-    if(focusTarget && focusTarget.focus) focusTarget.focus();
+    setTimeout(() => {
+        if(confirmActive !== next) return;
+        ok.disabled = false;
+        cancel.disabled = false;
+        const focusTarget = opts.danger ? cancel : ok;
+        if(focusTarget && focusTarget.focus) focusTarget.focus();
+    }, 80);
 }
 function uiConfirm(message,opts){
     const modal=document.getElementById('confirm-modal');
@@ -3951,6 +4003,7 @@ function uiConfirm(message,opts){
     });
 }
 function closeConfirm(result){
+    if(!confirmActive) return;
     const modal=document.getElementById('confirm-modal');
     if(modal){
         modal.style.display='none';
@@ -3982,23 +4035,29 @@ function updatePresence(tabs, botViewers, viewers){
     Object.keys(tabs||{}).forEach(tid=>{const s=document.getElementById('tab-subtext-'+tid);if(s&&tabs[tid]&&tabs[tid].length)s.innerText=tabs[tid].join(', ');});
     const list=document.getElementById('users-list');list.innerHTML='';
     let peerCount = 0;
+    let botCount = 0;
     const selfName = (myUsername || '').trim();
     const bots = new Set(botViewers || []);
     if(Array.isArray(viewers)){
         const peerIds = new Set();
+        const botIds = new Set();
         viewers.forEach(v=>{
             const vid = (v&&v.id ? String(v.id) : '').trim();
             const trimmed = (v&&v.name ? String(v.name) : vid).trim();
             const tid = v && v.tab_id !== undefined ? v.tab_id : '255';
             const isBot = Boolean((v && v.is_bot) || bots.has(trimmed));
             appendPresenceUserItem(list, trimmed, tid, isBot);
-            if(vid){
+            if(isBot){
+                if(vid) botIds.add(vid);
+                else if(trimmed) botCount++;
+            } else if(vid){
                 if(vid !== myViewerId) peerIds.add(vid);
             } else if(trimmed) {
                 peerCount++;
             }
         });
         peerCount += peerIds.size;
+        botCount += botIds.size;
     } else {
         let skippedSelf = false;
         Object.keys(tabs||{}).forEach(tid=>(tabs[tid]||[]).forEach(name=>{
@@ -4006,7 +4065,9 @@ function updatePresence(tabs, botViewers, viewers){
             const isBot = bots.has(trimmed);
             appendPresenceUserItem(list, trimmed, tid, isBot);
             if(trimmed){
-                if(!skippedSelf && selfName && trimmed === selfName){
+                if(isBot){
+                    botCount++;
+                } else if(!skippedSelf && selfName && trimmed === selfName){
                     skippedSelf = true;
                 } else {
                     peerCount++;
@@ -4019,9 +4080,10 @@ function updatePresence(tabs, botViewers, viewers){
         if(peerCount > 0){
             collabBadge.innerText = peerCount > 99 ? '99+' : peerCount;
             collabBadge.style.display = 'inline-flex';
-            collabBadge.title = `${peerCount} active collaborator(s)`;
+            collabBadge.title = `${peerCount} active collaborator(s)` + (botCount > 0 ? ` (+${botCount} AI agent)` : '');
         } else {
             collabBadge.style.display = 'none';
+            collabBadge.title = botCount > 0 ? `${botCount} AI agent(s) active` : '';
         }
     }
     activePeerCount = peerCount;
@@ -4064,6 +4126,10 @@ function restoreLayoutState(){
     } catch(e) {}
 }
 
+function formatChatTime(d){
+    const dt = (d && typeof d.getHours === 'function') ? d : new Date();
+    return String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+}
 function handleChatKey(e){if(e.key==='Enter')sendChatMessage();}
 function sendChatMessage(){
     const i=document.getElementById('chat-input'),t=(i.value||'').trim();
@@ -4074,7 +4140,7 @@ function sendChatMessage(){
         return;
     }
     const msgId='cmsg-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7);
-    sendJson({type:'control',action:'chat',id:msgId,viewer_id:myViewerId,sender:myUsername,message:t,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});
+    sendJson({type:'control',action:'chat',id:msgId,viewer_id:myViewerId,sender:myUsername,message:t,time:formatChatTime(new Date())});
     i.value='';
 }
 function appendChat(sender,msg,time,opts){
@@ -4084,7 +4150,7 @@ function appendChat(sender,msg,time,opts){
     const empty=c.querySelector('.chat-empty-state');
     if(empty)empty.remove();
 
-    const isSelf = Boolean((o.viewerId && o.viewerId === myViewerId) || sender === myUsername);
+    const isSelf = Boolean(o.viewerId ? (o.viewerId === myViewerId) : (sender === myUsername));
     const el=document.createElement('div');
     el.className=`chat-msg ${isSelf?'self':'other'}`;
     if(o.id) el.dataset.chatId = String(o.id);
@@ -4098,6 +4164,11 @@ function appendChat(sender,msg,time,opts){
     `;
     if(o.beforeEl){
         c.insertBefore(el, o.beforeEl);
+        while(c.children.length > MAX_LOG_DOM_ITEMS){
+            const first = c.children[0];
+            if(!first || first === el) break;
+            first.remove();
+        }
     } else {
         c.appendChild(el);
         while(c.children.length > MAX_LOG_DOM_ITEMS){
@@ -4549,6 +4620,22 @@ window.addEventListener('resize', () => {
         refitActive();
     }, 100);
 });
+function isOpenModalPresent(){
+    return Array.from(document.querySelectorAll('.modal-overlay')).some(m => {
+        if(!m || m.style.display === 'none') return false;
+        if(typeof getComputedStyle === 'function') return getComputedStyle(m).display !== 'none';
+        return true;
+    });
+}
+function isTerminalElementFocused(){
+    const el = document.activeElement;
+    return Boolean(el && el.closest && el.closest('.xterm'));
+}
+function isEditorElementFocused(){
+    const el = document.activeElement;
+    if(!el) return false;
+    return Boolean((el.closest && el.closest('.CodeMirror')) || (el.classList && el.classList.contains('editor-textarea')));
+}
 function isNonWorkbenchInputFocused(){
     const el = document.activeElement;
     if(!el) return false;
@@ -4575,7 +4662,7 @@ window.addEventListener('DOMContentLoaded',async()=>{
             if(sp && sp.style.display !== 'none') sp.style.display = 'none';
             return;
         }
-        if(isNonWorkbenchInputFocused()) return;
+        if(isOpenModalPresent() || isNonWorkbenchInputFocused()) return;
         if((e.ctrlKey || e.metaKey) && e.key === 's'){
             e.preventDefault();
             if(activeEditorTab && editorTabs[activeEditorTab]){
@@ -4586,11 +4673,11 @@ window.addEventListener('DOMContentLoaded',async()=>{
             e.preventDefault();
             toggleTerminalPanel();
         }
-        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b'){
+        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b' && !isTerminalElementFocused()){
             e.preventDefault();
             toggleFileManager();
         }
-        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f'){
+        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && !isTerminalElementFocused() && !isEditorElementFocused()){
             const fi = document.getElementById('fe-filter');
             if(fi && fileManagerOpen){
                 e.preventDefault();
@@ -4599,9 +4686,6 @@ window.addEventListener('DOMContentLoaded',async()=>{
             }
         }
         if(e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')){
-            const hasModal = Array.from(document.querySelectorAll('.modal-overlay')).some(m => getComputedStyle(m).display !== 'none');
-            if(hasModal) return;
-
             e.preventDefault();
             if(e.key === 'ArrowUp'){
                 focusEditorPane();
@@ -4721,19 +4805,21 @@ window.addEventListener('DOMContentLoaded',async()=>{
     setActiveContext('terminal');
     updateFullscreenUI(true);
 
-    // Load relay config with a timeout: used for the WS URL fallback and version badge.
+    // Load relay config with a timeout covering both headers and body: used for the WS URL fallback and version badge.
     let wsPath='/ws-rmte';
+    const cfgController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const cfgTimer = cfgController ? setTimeout(() => cfgController.abort(), 3000) : null;
     try{
-        const cfgController = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const cfgTimer = cfgController ? setTimeout(() => cfgController.abort(), 3000) : null;
         const r=await fetch('config.json',{cache:'no-store',signal:cfgController?cfgController.signal:undefined});
-        if(cfgTimer) clearTimeout(cfgTimer);
         if(r.ok){
             const c=await r.json();
             if(c.ws_path)wsPath=c.ws_path;
             if(c.version){const b=document.getElementById('brand-version');if(b)b.innerText=c.version.startsWith('v')?c.version:(c.version==='dev'?'dev':'v'+c.version);}
         }
     }catch(e){}
+    finally{
+        if(cfgTimer) clearTimeout(cfgTimer);
+    }
 
     // Fallback: derive WS URL from the page origin + relay config (ws_path)
     if(!document.getElementById('server').value){
