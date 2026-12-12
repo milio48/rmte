@@ -229,6 +229,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(relayWriteTimeout))
 
 	var auth struct {
 		Type            string `json:"type"`
@@ -338,16 +339,17 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		s, isResume := sessions[sessionID]
 		var proxySecret string
 		if auth.Preview {
-			if isResume && s.ProxySecret != "" {
-				proxySecret = s.ProxySecret
-			} else {
-				proxySecret = generatePassword(32)
-			}
 			if isResume {
 				s.Mutex.Lock()
+				proxySecret = s.ProxySecret
+				if proxySecret == "" {
+					proxySecret = generatePassword(32)
+				}
 				s.PreviewEnabled = true
 				s.ProxySecret = proxySecret
 				s.Mutex.Unlock()
+			} else {
+				proxySecret = generatePassword(32)
 			}
 		}
 

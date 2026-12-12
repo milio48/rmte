@@ -41,7 +41,14 @@ func handleWSProxy(w http.ResponseWriter, r *http.Request) {
 	s, exists := sessions[auth.SessionID]
 	sessionMu.RUnlock()
 
-	if !exists || s.ProxySecret == "" || subtle.ConstantTimeCompare([]byte(s.ProxySecret), []byte(auth.ProxySecret)) != 1 {
+	_ = rawConn.SetWriteDeadline(time.Now().Add(relayWriteTimeout))
+	var proxySecret string
+	if exists {
+		s.Mutex.RLock()
+		proxySecret = s.ProxySecret
+		s.Mutex.RUnlock()
+	}
+	if proxySecret == "" || subtle.ConstantTimeCompare([]byte(proxySecret), []byte(auth.ProxySecret)) != 1 {
 		rawConn.WriteJSON(map[string]string{
 			"type":    "error",
 			"message": "invalid proxy credentials or session not found",
@@ -52,10 +59,14 @@ func handleWSProxy(w http.ResponseWriter, r *http.Request) {
 
 	_ = rawConn.SetReadDeadline(time.Time{})
 	rawConn.SetReadLimit(relayFrameReadLimit())
-	rawConn.WriteJSON(map[string]string{
+	if err := rawConn.WriteJSON(map[string]string{
 		"type":    "auth_success",
 		"message": "host proxy connected",
-	})
+	}); err != nil {
+		rawConn.Close()
+		return
+	}
+	_ = rawConn.SetWriteDeadline(time.Time{})
 
 	netConn := newWSNetConn(rawConn)
 	smuxClient, err := smux.Client(netConn, createSmuxConfig())
@@ -146,7 +157,10 @@ func handlePreviewHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.PreviewEnabled {
+	s.Mutex.RLock()
+	previewEnabled := s.PreviewEnabled
+	s.Mutex.RUnlock()
+	if !previewEnabled {
 		http.Error(w, "Web Preview is disabled on this session by host (--web-preview flag required)", http.StatusForbidden)
 		return
 	}

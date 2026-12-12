@@ -2,14 +2,105 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+type handshakeDeadlineConn struct {
+	net.Conn
+	mu       sync.Mutex
+	deadline time.Time
+	writes   chan time.Time
+}
+
+func (c *handshakeDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	c.deadline = deadline
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *handshakeDeadlineConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	deadline := c.deadline
+	c.mu.Unlock()
+	c.writes <- deadline
+	return c.Conn.Write(p)
+}
+
+type handshakeDeadlineListener struct {
+	net.Listener
+	writes chan time.Time
+}
+
+func (l handshakeDeadlineListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &handshakeDeadlineConn{Conn: c, writes: l.writes}, nil
+}
+
+func TestRejectedAuthenticationHasWriteDeadline(t *testing.T) {
+	origCfg := serverCfg
+	serverCfg = &ServeConfig{Mode: modeHybrid, WebPath: "/", WSPath: "/ws-rmte"}
+	t.Cleanup(func() { serverCfg = origCfg })
+	for _, proxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("proxy=%v", proxy), func(t *testing.T) {
+			done := make(chan struct{})
+			writes := make(chan time.Time, 8)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				if proxy {
+					handleWSProxy(w, r)
+				} else {
+					handleWS(w, r)
+				}
+			}))
+			srv.Listener = handshakeDeadlineListener{Listener: srv.Listener, writes: writes}
+			srv.Start()
+			defer srv.Close()
+			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			auth := map[string]string{"type": "auth", "role": "host", "session_id": "invalid-id"}
+			if proxy {
+				auth["role"] = "host_proxy"
+			}
+			if err := c.WriteJSON(auth); err != nil {
+				t.Fatal(err)
+			}
+			var response map[string]string
+			if err := c.ReadJSON(&response); err != nil || response["type"] != "error" {
+				t.Fatalf("expected auth rejection, got %v, %v", response, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("rejected authentication handler did not return")
+			}
+			<-writes // HTTP upgrade precedes the rejected WebSocket response.
+			select {
+			case deadline := <-writes:
+				if remaining := time.Until(deadline); deadline.IsZero() || remaining <= 0 || remaining > relayWriteTimeout {
+					t.Fatalf("rejection write deadline = %v, want bounded future deadline", deadline)
+				}
+			default:
+				t.Fatal("missing rejection socket write")
+			}
+		})
+	}
+}
 
 // queuedServer returns a websocket URL whose server side is a queued
 // SafeConn handed to onConn.

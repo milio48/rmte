@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,106 @@ func (bc *boundedCapture) FormatOutput(clean string) string {
 		return clean + "\n[Output truncated by RMTE buffer limit]"
 	}
 	return clean
+}
+
+// posixExecCapture keeps possible sentinel bytes out of the output buffer, even
+// when a marker straddles the capture limit or the timeout grace period.
+type posixExecCapture struct {
+	capture                boundedCapture
+	startMarker, endPrefix []byte
+	pending                []byte
+	started, finished      bool
+	startNewline           int
+	exitCode               int
+}
+
+func newPOSIXExecCapture(startMarker, endPrefix []byte) *posixExecCapture {
+	return &posixExecCapture{
+		capture:     boundedCapture{limit: aiExecMaxCaptureBytes},
+		startMarker: startMarker,
+		endPrefix:   endPrefix,
+	}
+}
+
+func (p *posixExecCapture) Write(chunk []byte) {
+	// Scan every byte before retaining a suffix. Fixed-size batches also bound
+	// scratch memory when a caller supplies a very large chunk.
+	for len(chunk) > 0 && !p.finished {
+		n := min(len(chunk), 4096)
+		p.pending = append(p.pending, chunk[:n]...)
+		chunk = chunk[n:]
+		p.scan()
+	}
+}
+
+func (p *posixExecCapture) scan() {
+	if !p.started {
+		idx := bytes.Index(p.pending, p.startMarker)
+		if idx < 0 {
+			p.retain(len(p.startMarker) - 1)
+			return
+		}
+		p.pending = p.pending[idx+len(p.startMarker):]
+		p.started = true
+		p.startNewline = 1
+	}
+	for p.startNewline != 0 && len(p.pending) > 0 {
+		ch := p.pending[0]
+		if p.startNewline == 1 && ch == '\r' {
+			p.pending = p.pending[1:]
+			p.startNewline = 2
+			continue
+		}
+		if ch == '\n' {
+			p.pending = p.pending[1:]
+		}
+		p.startNewline = 0
+	}
+	for len(p.pending) > 0 {
+		idx := bytes.Index(p.pending, p.endPrefix)
+		if idx < 0 {
+			n := max(0, len(p.pending)-(len(p.endPrefix)-1))
+			p.capture.Write(p.pending[:n])
+			p.retain(len(p.pending) - n)
+			return
+		}
+		p.capture.Write(p.pending[:idx])
+		p.pending = p.pending[idx:]
+		after := p.pending[len(p.endPrefix):]
+		n := 0
+		for n < len(after) && n < 20 && after[n] >= '0' && after[n] <= '9' {
+			n++
+		}
+		if n < 20 && (n == len(after) || (n > 0 && len(after) == n+1 && after[n] == '_')) {
+			p.retain(len(p.pending))
+			return
+		}
+		if n > 0 && len(after) >= n+2 && after[n] == '_' && after[n+1] == '_' {
+			if code, err := strconv.Atoi(string(after[:n])); err == nil {
+				p.exitCode = code
+				p.finished = true
+				p.pending = nil
+				return
+			}
+		}
+		// An invalid suffix is ordinary output; retry in case another marker follows.
+		p.capture.Write(p.pending[:1])
+		p.pending = p.pending[1:]
+	}
+}
+
+func (p *posixExecCapture) retain(n int) {
+	n = min(n, len(p.pending))
+	copy(p.pending, p.pending[len(p.pending)-n:])
+	p.pending = p.pending[:n]
+}
+
+func (p *posixExecCapture) output() string {
+	if p.started && !p.finished {
+		p.capture.Write(p.pending)
+		p.pending = nil
+	}
+	return p.capture.FormatOutput(cleanAIPromptOutput(stripANSI(p.capture.buf.Bytes())))
 }
 
 // ephemeralExecSlots caps concurrent tab:"new" executions so one bot
@@ -241,33 +342,9 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 	timeoutTimer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
 	defer timeoutTimer.Stop()
 
-	var capBuf boundedCapture
-	capBuf.limit = aiExecMaxCaptureBytes
-	var searchTail []byte
-	started := false
+	capture := newPOSIXExecCapture(startMarker, endPrefix)
 	exitCode := 0
 	finished := false
-
-	appendTail := func(tail, chunk []byte, keep int) []byte {
-		tail = append(tail, chunk...)
-		if len(tail) > keep {
-			tail = append([]byte(nil), tail[len(tail)-keep:]...)
-		}
-		return tail
-	}
-
-	parseExitCode := func(after []byte) {
-		ecStr := ""
-		for i, ch := range after {
-			if ch == '_' || ch == '\r' || ch == '\n' {
-				ecStr = string(after[:i])
-				break
-			}
-		}
-		if ecStr != "" {
-			_, _ = fmt.Sscanf(ecStr, "%d", &exitCode)
-		}
-	}
 
 	for !finished {
 		select {
@@ -277,55 +354,10 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 				break
 			}
 
-			if !started {
-				searchTail = appendTail(searchTail, chunk, 64*1024)
-				if idx := bytes.Index(searchTail, startMarker); idx >= 0 {
-					started = true
-					afterStart := searchTail[idx+len(startMarker):]
-					if len(afterStart) > 0 && afterStart[0] == '\r' {
-						afterStart = afterStart[1:]
-					}
-					if len(afterStart) > 0 && afterStart[0] == '\n' {
-						afterStart = afterStart[1:]
-					}
-					searchTail = nil
-					capBuf.Write(afterStart)
-				} else {
-					continue
-				}
-			} else {
-				capBuf.Write(chunk)
-			}
-
-			if !capBuf.truncated {
-				b := capBuf.buf.Bytes()
-				if endIdx := bytes.Index(b, endPrefix); endIdx >= 0 {
-					parseExitCode(b[endIdx+len(endPrefix):])
-					kept := append([]byte(nil), b[:endIdx]...)
-					capBuf.buf.Reset()
-					capBuf.buf.Write(kept)
-					finished = true
-				} else if capBuf.buf.Len() > 0 {
-					tailKeep := len(endPrefix) + 64
-					if tailKeep < 256 {
-						tailKeep = 256
-					}
-					if len(b) > tailKeep {
-						searchTail = append([]byte(nil), b[len(b)-tailKeep:]...)
-					} else {
-						searchTail = append([]byte(nil), b...)
-					}
-				}
-			} else {
-				tailKeep := len(endPrefix) + 64
-				if tailKeep < 256 {
-					tailKeep = 256
-				}
-				searchTail = appendTail(searchTail, chunk, tailKeep)
-				if endIdx := bytes.Index(searchTail, endPrefix); endIdx >= 0 {
-					parseExitCode(searchTail[endIdx+len(endPrefix):])
-					finished = true
-				}
+			capture.Write(chunk)
+			finished = capture.finished
+			if finished {
+				exitCode = capture.exitCode
 			}
 
 		case <-tab.AIProcessDone:
@@ -352,21 +384,8 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 						shellRecovered = true
 						break
 					}
-					capBuf.Write(chunk)
-					if !capBuf.truncated {
-						b := capBuf.buf.Bytes()
-						if endIdx := bytes.Index(b, endPrefix); endIdx >= 0 {
-							kept := append([]byte(nil), b[:endIdx]...)
-							capBuf.buf.Reset()
-							capBuf.buf.Write(kept)
-							shellRecovered = true
-						}
-					} else {
-						searchTail = appendTail(searchTail, chunk, len(endPrefix)+64)
-						if bytes.Contains(searchTail, endPrefix) {
-							shellRecovered = true
-						}
-					}
+					capture.Write(chunk)
+					shellRecovered = capture.finished
 				case <-tab.AIProcessDone:
 					shellRecovered = true
 				case <-graceTimer.C:
@@ -394,12 +413,12 @@ func executeAICommand(tab *TabSession, command string, timeoutSec int) (string, 
 			}
 			graceTimer.Stop()
 
-			cleanOutput := capBuf.FormatOutput(cleanAIPromptOutput(stripANSI(capBuf.buf.Bytes())))
+			cleanOutput := capture.output()
 			return cleanOutput + fmt.Sprintf("\n[RMTE Error: Command timed out after %ds (exit 124). For background jobs/servers, set background: true or use 'nohup ... &']", timeoutSec), 124, nil
 		}
 	}
 
-	cleanOutput := capBuf.FormatOutput(cleanAIPromptOutput(stripANSI(capBuf.buf.Bytes())))
+	cleanOutput := capture.output()
 	return cleanOutput, exitCode, nil
 }
 

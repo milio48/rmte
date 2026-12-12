@@ -836,8 +836,8 @@ func TestByteCoalescerMaxPendingBackpressure(t *testing.T) {
 	c.Push([]byte(strings.Repeat("x", 16)))
 	<-firstEmitted
 
-	// Fill remaining pending budget (64 bytes), then push one more chunk that must block.
-	c.Push([]byte(strings.Repeat("y", 64)))
+	// The emitting 16-byte batch still counts toward the 64-byte budget.
+	c.Push([]byte(strings.Repeat("y", 48)))
 	pushDone := make(chan struct{})
 	go func() {
 		c.Push([]byte("overflow"))
@@ -860,7 +860,83 @@ func TestByteCoalescerMaxPendingBackpressure(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if totalBytes != 16+64+len("overflow") {
-		t.Fatalf("expected all 88 bytes emitted, got %d", totalBytes)
+	if totalBytes != 16+48+len("overflow") {
+		t.Fatalf("expected all 72 bytes emitted, got %d", totalBytes)
+	}
+}
+
+func TestByteCoalescerOversizedPushAndClose(t *testing.T) {
+	for _, closeWhileBlocked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closeWhileBlocked=%v", closeWhileBlocked), func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			var releaseOnce sync.Once
+			var got []byte
+			c := newByteCoalescerWithMaxPending(time.Millisecond, 16, 64, func(chunk []byte) {
+				once.Do(func() { close(entered) })
+				<-release
+				got = append(got, chunk...)
+			})
+			t.Cleanup(func() {
+				releaseOnce.Do(func() { close(release) })
+				c.Close()
+			})
+			payload := strings.Repeat("oversized", 100)
+			pushed := make(chan struct{})
+			go func() {
+				c.Push([]byte(payload))
+				close(pushed)
+			}()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("emitter did not start")
+			}
+			c.mu.Lock()
+			pending := c.pending
+			c.mu.Unlock()
+			if pending != 64 {
+				t.Fatalf("pending payload = %d, want 64 including in-flight batch", pending)
+			}
+			select {
+			case <-pushed:
+				t.Fatal("oversized Push bypassed the pending budget")
+			default:
+			}
+			closed := make(chan struct{})
+			if closeWhileBlocked {
+				go func() {
+					c.Close()
+					close(closed)
+				}()
+				select {
+				case <-pushed:
+				case <-time.After(time.Second):
+					t.Fatal("Close did not wake blocked Push")
+				}
+			}
+			releaseOnce.Do(func() { close(release) })
+			if closeWhileBlocked {
+				select {
+				case <-closed:
+				case <-time.After(time.Second):
+					t.Fatal("Close did not finish after emitter resumed")
+				}
+				if string(got) != payload[:64] {
+					t.Fatalf("Close did not flush accepted prefix: %q", got)
+				}
+			} else {
+				select {
+				case <-pushed:
+				case <-time.After(time.Second):
+					t.Fatal("oversized Push did not finish after drain")
+				}
+				c.Close()
+				if string(got) != payload {
+					t.Fatal("oversized Push lost or reordered bytes")
+				}
+			}
+		})
 	}
 }

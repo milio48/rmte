@@ -1555,9 +1555,11 @@ type byteCoalescer struct {
 	maxPending int
 	emit       func([]byte)
 
+	pushMu    sync.Mutex
 	mu        sync.Mutex
 	spaceCond *sync.Cond
 	buf       []byte
+	pending   int
 	closed    bool
 	wake      chan struct{}
 	done      chan struct{}
@@ -1594,22 +1596,28 @@ func newByteCoalescerWithMaxPending(window time.Duration, maxBytes, maxPending i
 }
 
 func (c *byteCoalescer) Push(p []byte) {
-	if len(p) == 0 {
-		return
-	}
+	c.pushMu.Lock()
+	defer c.pushMu.Unlock()
 	c.mu.Lock()
-	for !c.closed && len(c.buf) >= c.maxPending {
-		c.spaceCond.Wait()
-	}
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-	c.buf = append(c.buf, p...)
-	c.mu.Unlock()
-	select {
-	case c.wake <- struct{}{}:
-	default:
+	defer c.mu.Unlock()
+	for len(p) > 0 {
+		for !c.closed && c.pending >= c.maxPending {
+			c.spaceCond.Wait()
+		}
+		if c.closed {
+			return
+		}
+		n := c.maxPending - c.pending
+		if n > len(p) {
+			n = len(p)
+		}
+		c.buf = append(c.buf, p[:n]...)
+		c.pending += n
+		p = p[n:]
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -1647,9 +1655,9 @@ func (c *byteCoalescer) run() {
 	flush := func() bool {
 		c.mu.Lock()
 		chunk := c.buf
+		batchSize := len(chunk)
 		c.buf = nil
 		closed := c.closed
-		c.spaceCond.Broadcast()
 		c.mu.Unlock()
 		for len(chunk) > 0 {
 			n := len(chunk)
@@ -1659,6 +1667,11 @@ func (c *byteCoalescer) run() {
 			c.emit(chunk[:n])
 			chunk = chunk[n:]
 		}
+		chunk = nil
+		c.mu.Lock()
+		c.pending -= batchSize
+		c.spaceCond.Broadcast()
+		c.mu.Unlock()
 		return closed
 	}
 	for {
