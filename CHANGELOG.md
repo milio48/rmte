@@ -28,6 +28,8 @@ Hardening and Web IDE overhaul release. No breaking changes; existing sessions, 
 - Duplicate-host rejection, unique connection IDs, fail-closed admin token, cron lock guard, AI tab recovery.
 - Host-side output coalescing before E2EE encryption; relay write queue 256 → 1024. Large bursts (10k lines) over WAN relays no longer drop viewers.
 - CI runs tests on push/PR (Ubuntu + Windows); releases tag-only.
+- Pre-auth WebSocket deadlines, bounded capture/coalescer buffers, and exec request correlation; audited pre-release.
+
 
 ### Docs
 - Agent-readable documentation: `llms.txt`, `llms-full.txt`, `AGENTS.md`; MCP page lists all 11 tools with client configs.
