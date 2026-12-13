@@ -346,10 +346,11 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 				resp.StatusCode == http.StatusUnauthorized ||
 				resp.StatusCode == http.StatusBadRequest ||
 				resp.StatusCode == http.StatusRequestEntityTooLarge {
-				if resp.StatusCode == http.StatusConflict {
-					pc.nextSeq = seq
-				}
-				if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				isRejectPreAccept := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge
+				// 409/410/401/403 leave the transport permanently dead or out of sync;
+				// 400/413 only keeps the sequence intact if this was attempt 0 (no prior
+				// ambiguous timeout/5xx retry could have already reached the relay).
+				if !isRejectPreAccept || attempt > 0 {
 					pc.cancel()
 				}
 				if msg := parsePollErrorMsg(respBody); msg != "" {

@@ -1048,9 +1048,15 @@ func TestPollClientRejectedSendPreservesSeqAndFatalPollCancels(t *testing.T) {
 			writePollJSONError(w, http.StatusRequestEntityTooLarge, "too large")
 			return
 		}
-		if r.URL.Path == "/ws-rmte-poll/poll" && force403Poll.Load() {
-			writePollJSONError(w, http.StatusForbidden, "blocked")
-			return
+		if r.URL.Path == "/ws-rmte-poll/poll" {
+			if force403Poll.Load() {
+				writePollJSONError(w, http.StatusForbidden, "blocked")
+				return
+			}
+			// Clamp poll wait in this test so force403Poll takes effect within ~1s.
+			q := r.URL.Query()
+			q.Set("wait", "1")
+			r.URL.RawQuery = q.Encode()
 		}
 		handlePollHTTP(w, r)
 	}))
@@ -1068,7 +1074,7 @@ func TestPollClientRejectedSendPreservesSeqAndFatalPollCancels(t *testing.T) {
 		t.Fatalf("warmup exec: %v", err)
 	}
 
-	// Rejected 413 must NOT consume sequence number and leave future sends broken with 409.
+	// Rejected 413 on attempt 0 must NOT consume sequence number and leave future sends broken with 409.
 	force413.Store(true)
 	if _, _, err := bot.ExecCommand("echo blocked-once", 5, false, ""); err == nil || !strings.Contains(err.Error(), "413") {
 		t.Fatalf("expected 413 error on oversized send, got %v", err)
@@ -1082,10 +1088,54 @@ func TestPollClientRejectedSendPreservesSeqAndFatalPollCancels(t *testing.T) {
 	force403Poll.Store(true)
 	select {
 	case <-bot.closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("expected BotClient to close after fatal 403 /poll")
 	}
 	if err := bot.conn.WriteJSON(map[string]interface{}{"type": "control", "action": "ai_get_info"}); err == nil {
 		t.Fatal("expected WriteJSON to fail after fatal /poll cancelled baseCtx")
+	}
+
+	// Validate path collision rules: allow broader /app/ with /app/ws, reject shadowed /ws-rmte-poll/auth/.
+	if !validateWebPathNotShadowingPoll("/app/", "/app/ws") {
+		t.Fatal("expected /app/ and /app/ws to coexist cleanly")
+	}
+	if validateWebPathNotShadowingPoll("/ws-rmte-poll/auth/", "/ws-rmte") {
+		t.Fatal("expected nested /ws-rmte-poll/auth/ under poll prefix to be rejected")
+	}
+
+	// Ambiguous retry (502 then 413) must cancel the transport rather than reuse seq.
+	var armed502 atomic.Bool
+	var seqStage atomic.Int32
+	proxyErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws-rmte-poll/send" && armed502.Load() {
+			n := seqStage.Add(1)
+			if n == 1 { // attempt 0 -> 502 (ambiguous)
+				http.Error(w, "ambiguous 502", http.StatusBadGateway)
+				return
+			}
+			if n == 2 { // attempt 1 -> 413 -> must cancel transport
+				writePollJSONError(w, http.StatusRequestEntityTooLarge, "too large on retry")
+				return
+			}
+		}
+		handlePollHTTP(w, r)
+	}))
+	defer proxyErr.Close()
+
+	bot2, err := newBotClient(proxyErr.URL+"/ws-rmte", "pollcli2", "pass1234", "cli-bot-2", false)
+	if err != nil {
+		t.Fatalf("newBotClient bot2: %v", err)
+	}
+	defer bot2.Close()
+	if _, _, err := bot2.ExecCommand("echo ready2", 10, false, ""); err != nil {
+		t.Fatalf("bot2 warmup exec: %v", err)
+	}
+	armed502.Store(true)
+	pc2 := bot2.conn.(*pollClient)
+	if err := pc2.WriteMessage(websocket.TextMessage, []byte(`{"type":"control","action":"ping","t":1}`)); err == nil {
+		t.Fatal("expected retry 502->413 error")
+	}
+	if err := pc2.WriteMessage(websocket.TextMessage, []byte(`{"type":"control","action":"ping","t":2}`)); !errors.Is(err, websocket.ErrCloseSent) {
+		t.Fatalf("expected cancelled transport (ErrCloseSent) after retry 502->413, got %v", err)
 	}
 }

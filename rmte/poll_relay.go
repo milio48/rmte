@@ -92,6 +92,19 @@ func relayPollPrefixForWS(wsPath string) string {
 	return ws + "-poll/"
 }
 
+// validateWebPathNotShadowingPoll ensures webPath neither equals the WS/poll
+// paths nor sits underneath the polling prefix (which would shadow poll routes),
+// while still allowing broader UI prefixes like webPath=/app/ with wsPath=/app/ws.
+func validateWebPathNotShadowingPoll(webPath, wsPath string) bool {
+	wp := normalizeWebPath(webPath)
+	ws := normalizePath(wsPath)
+	pollPrefix := relayPollPrefixForWS(ws)
+	if ws+"/" == wp || wp == pollPrefix || strings.HasPrefix(wp, pollPrefix) {
+		return false
+	}
+	return true
+}
+
 func relayPollPrefix() string {
 	wsPath := defaultWSPath
 	if serverCfg != nil && serverCfg.WSPath != "" {
@@ -458,17 +471,24 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 		maxViewers = serverCfg.MaxViewers
 	}
 
+	// Register in pollRegistry BEFORE exposing pc in s.Viewers so any concurrent
+	// overflow/unregister can never run before pollRegistry contains pc.connID.
+	startPollSweeper()
+	registerPollConn(pc)
+
 	// Hold sessionMu.RLock across s.Mutex.Lock registration so terminateSession /
 	// grace expiry cannot delete s from sessions between lookup and insert.
 	sessionMu.RLock()
 	s, ok := sessions[sessionID]
 	if !ok {
 		sessionMu.RUnlock()
+		deletePollConnFromRegistry(connID)
 		writePollJSONError(w, http.StatusForbidden, "session not found")
 		return
 	}
 	if s.AuthToken != "" && subtle.ConstantTimeCompare([]byte(auth.AuthToken), []byte(s.AuthToken)) != 1 {
 		sessionMu.RUnlock()
+		deletePollConnFromRegistry(connID)
 		writePollJSONError(w, http.StatusForbidden, "invalid password")
 		fmt.Printf("Viewer %s rejected (HTTPS poll): invalid auth token for session %s\n", viewerID, sessionID)
 		return
@@ -483,6 +503,7 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 		if totalConns >= maxViewers {
 			s.Mutex.Unlock()
 			sessionMu.RUnlock()
+			deletePollConnFromRegistry(connID)
 			writePollJSONError(w, http.StatusForbidden, "session full")
 			return
 		}
@@ -495,9 +516,6 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 	hostConnectedNow := s.Host != nil
 	s.Mutex.Unlock()
 	sessionMu.RUnlock()
-
-	startPollSweeper()
-	registerPollConn(pc)
 
 	fmt.Printf("Viewer %s connected via HTTPS poll to session %s (Conn: %s, Protocol: %s)\n", viewerID, sessionID, connID, auth.ProtocolVersion)
 

@@ -372,7 +372,7 @@ func cmdServe() {
 	cfg.WSPath = normalizePath(cfg.WSPath)
 	pollPrefix := relayPollPrefixForWS(cfg.WSPath)
 	pollStem := strings.TrimSuffix(pollPrefix, "/")
-	if !cfg.NoWeb && (cfg.WSPath+"/" == cfg.WebPath || cfg.WebPath == pollPrefix || (cfg.WebPath != "/" && (strings.HasPrefix(cfg.WebPath, pollPrefix) || strings.HasPrefix(pollPrefix, cfg.WebPath)))) {
+	if !cfg.NoWeb && !validateWebPathNotShadowingPoll(cfg.WebPath, cfg.WSPath) {
 		fatalf("Error: --ws-path and --web-path must differ")
 	}
 
