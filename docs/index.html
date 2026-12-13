@@ -1643,7 +1643,7 @@
               <div class="node-subtitle">rmte.biz.id or Self-Hosted VPS</div>
             </div>
             <ul class="node-list">
-              <li><span class="bullet-icon">🔀</span><span><strong>WebSocket Router:</strong> /ws-rmte routes sealed
+              <li><span class="bullet-icon">🔀</span><span><strong>WebSocket &amp; Polling Router:</strong> /ws-rmte (and /ws-rmte-poll/ fallback) routes sealed
                   frames by session</span></li>
               <li><span class="bullet-icon">📦</span><span><strong>Web IDE Host:</strong> Embedded HTML, CSS &
                   WASM</span></li>
@@ -1690,7 +1690,7 @@
             </div>
             <div class="node-subcard" style="margin-top: 6px; border-color: rgba(188, 140, 255, 0.35); background: rgba(188, 140, 255, 0.05);">
               <div class="node-subcard-title" style="color: var(--accent-purple);">🤖 AI Agents &amp; Headless CLI</div>
-              <p>Connect Claude Desktop, Cursor, Antigravity, or CI/CD automation via <code>rmte mcp</code> and <code>rmte exec</code> over E2EE into isolated <code>[AI]</code> tabs with read-only spectator protection.</p>
+              <p>Connect Claude Desktop, Cursor, Antigravity, or CI/CD automation via <code>rmte mcp</code> and <code>rmte exec</code> over E2EE into isolated <code>[AI]</code> tabs with read-only spectator protection and automatic HTTPS polling fallback behind restrictive proxies.</p>
             </div>
           </div>
         </div>
@@ -2199,7 +2199,7 @@
                 <tr>
                   <td><code>--ws-path</code></td>
                   <td><code>/ws-rmte</code></td>
-                  <td>WebSocket endpoint for hosts and clients.</td>
+                  <td>WebSocket endpoint for hosts and clients (with companion <code>&lt;ws-path&gt;-poll/</code> HTTPS polling endpoints for <code>rmte exec</code> / <code>rmte mcp</code> fallback).</td>
                 </tr>
                 <tr>
                   <td><code>--no-web</code></td>
@@ -2365,7 +2365,7 @@
           <h4 style="font-size: 0.95rem; font-weight: 700; color: #39c5cf; margin-bottom: 8px; display:flex; align-items:center; gap:6px;">
             <span>⚡</span> <code>rmte exec</code> (Headless Remote CLI Execution)
           </h4>
-          <p style="color: var(--text-muted); font-size: 0.82rem; margin-bottom: 10px;">Runs one shell command on a host started with <code>--allow-exec</code>, prints its output and exits with the command's exit code. Ideal for scripts and CI/CD.</p>
+          <p style="color: var(--text-muted); font-size: 0.82rem; margin-bottom: 10px;">Runs one shell command on a host started with <code>--allow-exec</code>, prints its output and exits with the command's exit code. Ideal for scripts and CI/CD. Automatically falls back to HTTPS long-polling (<code>&lt;ws-path&gt;-poll/</code>) when WebSocket upgrades are blocked; set <code>RMTE_TRANSPORT=ws|https</code> to override.</p>
           <div class="table-container">
             <table class="cheat-table">
               <thead>
@@ -2435,7 +2435,7 @@
           <h4 style="font-size: 0.95rem; font-weight: 700; color: #bc8cff; margin-bottom: 8px; display:flex; align-items:center; gap:6px;">
             <span>🤖</span> <code>rmte mcp</code> (Model Context Protocol AI Server)
           </h4>
-          <p style="color: var(--text-muted); font-size: 0.82rem; margin-bottom: 10px;">Starts a stdio JSON-RPC 2.0 Model Context Protocol server so AI agents (Claude Desktop, Cursor, Claude Code, Antigravity) can work on a host started with <code>--allow-exec</code>.</p>
+          <p style="color: var(--text-muted); font-size: 0.82rem; margin-bottom: 10px;">Starts a stdio JSON-RPC 2.0 Model Context Protocol server so AI agents (Claude Desktop, Cursor, Claude Code, Antigravity) can work on a host started with <code>--allow-exec</code>. Supports automatic WebSocket → HTTPS long-polling fallback (<code>RMTE_TRANSPORT=ws|https</code>).</p>
           <div class="table-container">
             <table class="cheat-table">
               <thead>
@@ -2577,6 +2577,11 @@
                   <td>All commands</td>
                   <td>Set to <code>off</code> to never redirect DNS to public resolvers. By default only Go's built-in <code>127.0.0.1:53</code> / <code>[::1]:53</code> fallback is redirected, and only when no resolver is configured.</td>
                 </tr>
+                <tr>
+                  <td><code>RMTE_TRANSPORT</code></td>
+                  <td><code>exec</code>, <code>mcp</code></td>
+                  <td>Force <code>ws</code> (WebSocket only) or <code>https</code> (HTTPS long-polling only). When unset, defaults to automatic WebSocket with HTTPS polling fallback on handshake failure.</td>
+                </tr>
               </tbody>
             </table>
           </div>
@@ -2649,7 +2654,8 @@
       name: '',
       adminPass: '',
       adminPath: '/admin',
-      webPreview: false,
+      webPreviewShare: true,
+      webPreviewServe: false,
       allowExec: false,
       sandbox: false,
       execCmd: 'uname -a',
@@ -2975,7 +2981,7 @@
             </div>
             <div class="param-checkboxes">
               <label class="checkbox-label">
-                <input type="checkbox" ${state.webPreview ? 'checked' : ''} onchange="updateParam('webPreview', this.checked)">
+                <input type="checkbox" ${state.webPreviewShare ? 'checked' : ''} onchange="updateParam('webPreviewShare', this.checked)">
                 Enable Embedded Browser Preview (--web-preview)
               </label>
               <label class="checkbox-label">
@@ -3115,7 +3121,7 @@
                 Bind to 0.0.0.0 for external access (--public)
               </label>
               <label class="checkbox-label">
-                <input type="checkbox" ${state.webPreview ? 'checked' : ''} onchange="updateParam('webPreview', this.checked)">
+                <input type="checkbox" ${state.webPreviewServe ? 'checked' : ''} onchange="updateParam('webPreviewServe', this.checked)">
                 Enable Embedded Browser Preview (--web-preview)
               </label>
               <label class="checkbox-label">
@@ -3163,7 +3169,7 @@
             </div>
             <div class="param-checkboxes">
               <label class="checkbox-label">
-                <input type="checkbox" ${state.webPreview ? 'checked' : ''} onchange="updateParam('webPreview', this.checked)">
+                <input type="checkbox" ${state.webPreviewShare ? 'checked' : ''} onchange="updateParam('webPreviewShare', this.checked)">
                 Enable Embedded Browser Preview (--web-preview)
               </label>
               <label class="checkbox-label">
@@ -3242,7 +3248,7 @@
             </div>
             <div class="param-checkboxes">
               <label class="checkbox-label">
-                <input type="checkbox" ${state.webPreview ? 'checked' : ''} onchange="updateParam('webPreview', this.checked)">
+                <input type="checkbox" ${state.webPreviewServe ? 'checked' : ''} onchange="updateParam('webPreviewServe', this.checked)">
                 Enable Embedded Browser Preview (--web-preview)
               </label>
               <label class="checkbox-label">
@@ -3439,7 +3445,7 @@
           if (state.password) cmd += quoteCliFlag('--pass', state.password, isWin);
           if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
-          if (!state.webPreview) cmd += ' --web-preview=false';
+          if (!state.webPreviewShare) cmd += ' --web-preview=false';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.quiet) cmd += ' -q';
@@ -3482,7 +3488,7 @@
           if (state.sessionId) cmd += quoteCliFlag('--id', state.sessionId, isWin);
           if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
-          if (state.webPreview) cmd += ' --web-preview';
+          if (state.webPreviewServe) cmd += ' --web-preview';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.adminPass) {
@@ -3498,7 +3504,7 @@
           if (state.password) cmd += quoteCliFlag('--pass', state.password, isWin);
           if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
-          if (!state.webPreview) cmd += ' --web-preview=false';
+          if (!state.webPreviewShare) cmd += ' --web-preview=false';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.quiet) cmd += ' -q';
@@ -3521,7 +3527,7 @@
           if (state.sessionId) cmd += quoteCliFlag('--id', state.sessionId, isWin);
           if (state.dir) cmd += quoteCliFlag('--dir', state.dir, isWin);
           if (state.buffer && state.buffer !== '1') cmd += ` --buffer=${state.buffer}`;
-          if (state.webPreview) cmd += ' --web-preview';
+          if (state.webPreviewServe) cmd += ' --web-preview';
           if (state.allowExec) cmd += ' --allow-exec';
           if (state.sandbox) cmd += ' --sandbox';
           if (state.adminPass) {

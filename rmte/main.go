@@ -370,7 +370,9 @@ func cmdServe() {
 
 	cfg.WebPath = normalizeWebPath(cfg.WebPath)
 	cfg.WSPath = normalizePath(cfg.WSPath)
-	if !cfg.NoWeb && cfg.WSPath+"/" == cfg.WebPath {
+	pollPrefix := relayPollPrefixForWS(cfg.WSPath)
+	pollStem := strings.TrimSuffix(pollPrefix, "/")
+	if !cfg.NoWeb && (cfg.WSPath+"/" == cfg.WebPath || cfg.WebPath == pollPrefix) {
 		fatalf("Error: --ws-path and --web-path must differ")
 	}
 
@@ -386,7 +388,7 @@ func cmdServe() {
 		if !cfg.NoWeb && (cfg.AdminPath == strings.TrimSuffix(cfg.WebPath, "/") || cfg.AdminPath+"/" == cfg.WebPath) {
 			fatalf("Error: --admin-path and --web-path must differ")
 		}
-		if cfg.AdminPath == cfg.WSPath || cfg.AdminPath == cfg.WSPath+"-proxy" {
+		if cfg.AdminPath == cfg.WSPath || cfg.AdminPath == cfg.WSPath+"-proxy" || cfg.AdminPath == pollStem || strings.HasPrefix(cfg.AdminPath, pollPrefix) {
 			fatalf("Error: --admin-path and --ws-path must differ")
 		}
 		if cfg.AdminPath == "/p" || cfg.AdminPath == "/p/" {
@@ -720,6 +722,10 @@ func cmdExec() {
 		}
 	}
 
+	if _, err := resolveBotTransportMode(); err != nil {
+		fatalf("Error: %v", err)
+	}
+
 	if resolvedID == "" || resolvedPass == "" {
 		fatalf("Error: session ID and password are required for rmte exec (set via --id/--pass, --pass-file, or RMTE_ID/RMTE_PASS)")
 	}
@@ -794,6 +800,10 @@ func cmdMCP() {
 		if envS := os.Getenv("RMTE_SERVER"); envS != "" {
 			resolvedServer = envS
 		}
+	}
+
+	if _, err := resolveBotTransportMode(); err != nil {
+		fatalf("Error: %v", err)
 	}
 
 	if resolvedID == "" || resolvedPass == "" {
@@ -922,6 +932,8 @@ Notes:
   * If --id is specified, must be lowercase alphanumeric (a-z, 0-9) up to 10 chars.
   * Web Browser Preview is enabled by default for share (use --web-preview for serve).
   * Remote execution (exec/mcp) requires host started with --allow-exec.
+  * exec/mcp automatically fall back to HTTPS polling when WebSocket upgrades are blocked
+    by a proxy; set RMTE_TRANSPORT=ws|https to force a single transport.
   * Default bind for serve is 127.0.0.1; use --public to bind 0.0.0.0.
 `, appVersion, defaultPublicRelay, defaultPublicRelay, defaultPort, defaultWSPath, defaultPublicRelay, defaultPublicRelay, defaultPublicRelay)
 }

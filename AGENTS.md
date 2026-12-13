@@ -5,7 +5,7 @@ This repository builds **RMTE**, a single-binary Go remote terminal relay, Web I
 ## Repository Layout
 
 - `rmte/` — Main Go module & application source (`package main`).
-  - `main.go`, `server.go`, `host.go`, `host_ai.go`, `bot_client.go`, `mcp.go`, `crypto.go`, `safe_conn.go`, `preview.go`, `admin.go`, etc.
+  - `main.go`, `server.go`, `host.go`, `host_ai.go`, `bot_client.go`, `poll_relay.go`, `poll_client.go`, `mcp.go`, `crypto.go`, `safe_conn.go`, `preview.go`, `admin.go`, etc.
   - `rmte/ui/` — Static frontend (`index.html`, `app.js`, `app.css`, `tokens.css`, `admin.html`, `crypto_shim.js`, `rmte.svg`), embedded at compile time via `//go:embed ui/*` in `rmte/web.go`. No npm/bundler build step.
 - `docs/` — GitHub Pages site (`https://rmte.biz.id`): `index.html`, `mcp.html`, `install.sh`, `install.ps1`, `llms.txt`, `llms-full.txt`. (Avoid committing temporary binaries/PIDs in `docs/`.)
 - `README.md`, `CHANGELOG.md`, `SECURITY.md` — Top-level documentation.
@@ -25,8 +25,8 @@ CI (`.github/workflows/publish.yml`) runs Go tests on Ubuntu + Windows on `push`
 
 1. **Zero-Knowledge E2EE Relay (Do Not Break):**
    - Terminal binary frames, Tab 255 file frames, and sealed control envelopes (`ctlChannel`) are encrypted/authenticated end-to-end with client-derived AES-256-GCM keys.
-   - **Never** decrypt, parse, modify, or coalesce frames inside the relay (`server.go` / `safe_conn.go`). Terminal stream coalescing (`byteCoalescer`) lives host-side in `host.go` *before* `encryptBinary`.
-   - Keep relay writes bounded and non-blocking (`SafeConn.startWriteQueue`); a stalled peer must disconnect rather than stall session locks.
+   - **Never** decrypt, parse, modify, or coalesce frames inside the relay (`server.go` / `safe_conn.go` / `poll_relay.go`). Terminal stream coalescing (`byteCoalescer`) lives host-side in `host.go` *before* `encryptBinary`. Note: `pollConn` (`poll_relay.go`) checks only the unencrypted leading tab-id byte (`data[0] == 255`) on binary frames to drop terminal streams before buffering, without inspecting encrypted payloads.
+   - Keep relay writes bounded and non-blocking (`SafeConn.startWriteQueue` and `pollConn`'s non-blocking mailbox); a stalled peer must disconnect rather than stall session locks, and `pollConn.mu` must never acquire `s.Mutex` or `sessionMu`.
 
 2. **Web Preview vs File Viewer Sandbox Tradeoff (`C1`):**
    - Web Preview (`#preview-frame` in `rmte/ui/index.html`) intentionally keeps `sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-same-origin"` alongside its explicit dismissible security warning so modern dev apps (HMR, `localStorage`, cookies) work cleanly. Do not remove `allow-same-origin` from `#preview-frame`.

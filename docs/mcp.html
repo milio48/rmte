@@ -751,7 +751,7 @@
         Step 2: Configure Your AI Coding Assistant
       </h3>
       <p style="font-size:0.83rem; color:var(--text-muted); margin-bottom:12px;">
-        <code>rmte mcp</code> uses <strong>stdio transport by design</strong> (JSON-RPC 2.0 over stdin/stdout): keys are derived locally from the session password and the relay never sees them. The target host must be started with <code>--allow-exec</code>; pass <code>--sandbox</code> on the host to confine file tools to <code>--dir</code> (shell commands are not jailed). Credentials can be supplied via <code>env</code> (<code>RMTE_PASS</code>, <code>RMTE_ID</code>, <code>RMTE_SERVER</code>), <code>--pass-file</code>, or CLI flags.
+        <code>rmte mcp</code> uses <strong>stdio transport by design</strong> (JSON-RPC 2.0 over stdin/stdout): keys are derived locally from the session password and the relay never sees them. Outbound relay connections try WebSocket first and automatically fall back to E2EE HTTPS long-polling (<code>&lt;ws-path&gt;-poll/</code>) when a proxy or firewall blocks WebSocket upgrades (override with <code>RMTE_TRANSPORT=ws|https</code>). The target host must be started with <code>--allow-exec</code>; pass <code>--sandbox</code> on the host to confine file tools to <code>--dir</code> (shell commands are not jailed). Credentials can be supplied via <code>env</code> (<code>RMTE_PASS</code>, <code>RMTE_ID</code>, <code>RMTE_SERVER</code>), <code>--pass-file</code>, or CLI flags.
       </p>
 
       <!-- Claude Desktop Config -->
@@ -1148,6 +1148,13 @@ echo "Remote test status: $?"</code></pre>
           Pass the <code>--insecure</code> flag in your MCP server arguments or CLI exec command:
           <br>
           <code>rmte mcp --server-relay="wss://my-internal-relay:8048/ws-rmte" --insecure --id="mysession" --pass="secret"</code>
+        </div>
+      </div>
+
+      <div class="faq-item">
+        <div class="faq-q"><span>🔀</span> What if a corporate proxy or firewall blocks WebSocket upgrades?</div>
+        <div class="faq-a">
+          <code>rmte mcp</code> and <code>rmte exec</code> automatically fall back to standard E2EE HTTPS long-polling (<code>&lt;ws-path&gt;-poll/</code>) if the initial WebSocket handshake fails, with all control messages and Tab 255 file transfers still sealed end-to-end. You can force a single transport by setting <code>RMTE_TRANSPORT=ws</code> or <code>RMTE_TRANSPORT=https</code> in the process environment. Auth rejections (such as an invalid password) fail fast without falling back.
         </div>
       </div>
 

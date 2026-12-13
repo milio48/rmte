@@ -96,7 +96,7 @@ Runs the HTTP Web UI + WebSocket relay server (binds `127.0.0.1:8048` unless `--
 - `--insecure`: Skip TLS verification
 
 ### `rmte exec`
-Executes one command on a host running with `--allow-exec`, streams output, and exits with the remote exit code.
+Executes one command on a host running with `--allow-exec`, streams output, and exits with the remote exit code. Connects via WebSocket and automatically falls back to E2EE HTTPS long-polling (`<ws-path>-poll/`) if the WebSocket handshake fails (`RMTE_TRANSPORT=ws|https` forces one transport).
 
 - `--server-relay`, `--server`: Relay WebSocket URL
 - `--id`: Required session ID
@@ -109,6 +109,8 @@ Executes one command on a host running with `--allow-exec`, streams output, and 
 - `-- <command...>`: Arguments after `--` are OS-quoted cleanly on the host
 
 ### `rmte mcp`
+Runs a stdio JSON-RPC 2.0 MCP server with automatic WebSocket → HTTPS long-polling fallback (`<ws-path>-poll/`, controlled by `RMTE_TRANSPORT`).
+
 - `--server-relay`, `--server`: Relay WebSocket URL
 - `--id`: Required session ID
 - `--pass`, `--password`, `--pass-file`: Session password
@@ -135,6 +137,7 @@ Environment variables:
 - `RMTE_ID`: Default session ID
 - `RMTE_ADMIN_PASS`: Relay admin password (`serve`)
 - `RMTE_DNS_FALLBACK`: Set to `off` to disable fallback DNS redirection when no system resolver is configured
+- `RMTE_TRANSPORT`: Force `ws` or `https` for `rmte exec` / `rmte mcp` (unset defaults to automatic WebSocket with HTTPS long-polling fallback on handshake failure; invalid values exit at startup)
 
 ---
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Transport & CLI
+- Added E2EE HTTPS long-polling fallback transport (`<ws-path>-poll/{auth,send,poll,close}`) for `rmte exec` and `rmte mcp` when proxies or firewalls block WebSocket upgrades.
+- `RMTE_TRANSPORT=ws|https` forces a single transport; unset defaults to automatic WebSocket with HTTPS polling fallback on dial/handshake failure (auth errors fail fast with no fallback).
+- Clear distinction on `POST .../auth` failures: JSON `{"type":"error"}` preserves exact relay rejection (`invalid password`, `session not found`, etc.), non-JSON `404` reports missing polling support, and non-JSON `403` reports an intermediary proxy/WAF block.
+- Relay polling connections share `MaxViewers`, `--no-cli`, IP-ban, and `terminateSession` lifecycle guards, filter non-Tab-255 terminal frames, and sweep stale mailboxes after 90s.
+
+### Docs
+- Fixed `docs/index.html` command builder `--web-preview` checkbox defaults: public `share` and self-hosted `share` default to enabled (`--web-preview=false` when unchecked), while `standalone` and `hybrid` serve modes default to disabled (`--web-preview` when checked).
+
 ## v0.8.1
 
 Hardening and Web IDE overhaul release. No breaking changes; existing sessions, flags, and MCP clients keep working.

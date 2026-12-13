@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -26,15 +28,45 @@ func backoffDelay(attempt int) time.Duration {
 	return d
 }
 
-func dialAndAuthViewer(serverURL, sessionID, password, viewerID, displayName string, ctl *ctlChannel) (*SafeConn, error) {
-	u, err := url.Parse(serverURL)
+var errWSHandshake = errors.New("websocket handshake failed")
+
+func deriveWSURL(rawServerURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawServerURL))
 	if err != nil {
-		return nil, err
+		return "", err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	case "ws", "wss":
+	case "":
+		return "", fmt.Errorf("missing URL scheme in %q", rawServerURL)
+	default:
+		return "", fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+	}
+	return u.String(), nil
+}
+
+func dialAndAuthViewer(serverURL, sessionID, password, viewerID, displayName string, ctl *ctlChannel) (*SafeConn, error) {
+	wsURL, err := deriveWSURL(serverURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errWSHandshake, err)
 	}
 
-	rawConn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = 5 * time.Second
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rawConn, resp, err := dialer.DialContext(dialCtx, wsURL, nil)
 	if err != nil {
-		return nil, err
+		if resp != nil {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("%w: %v (HTTP %d)", errWSHandshake, err, resp.StatusCode)
+		}
+		return nil, fmt.Errorf("%w: %v", errWSHandshake, err)
 	}
 	conn := &SafeConn{Conn: rawConn}
 

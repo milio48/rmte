@@ -11,18 +11,14 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// setupTLSConfig ensures valid root CA certificates are available on environments like
-// Android, Termux, or minimal containers where /etc/ssl/certs is absent.
-func setupTLSConfig(insecure bool) {
+// buildTLSConfig constructs a TLS configuration with bundled root CAs (for
+// Android, Termux, or minimal containers where system certs may be absent), or
+// skips verification when insecure is true.
+func buildTLSConfig(insecure bool) *tls.Config {
 	if insecure {
-		tlsConfig := &tls.Config{
+		return &tls.Config{
 			InsecureSkipVerify: true,
 		}
-		websocket.DefaultDialer.TLSClientConfig = tlsConfig
-		if t, ok := http.DefaultTransport.(*http.Transport); ok {
-			t.TLSClientConfig = tlsConfig
-		}
-		return
 	}
 
 	pool, err := x509.SystemCertPool()
@@ -77,9 +73,15 @@ func setupTLSConfig(insecure bool) {
 		log.Println("[TLS] Warning: failed to parse embedded root CA bundle")
 	}
 
-	tlsConfig := &tls.Config{
+	return &tls.Config{
 		RootCAs: pool,
 	}
+}
+
+// setupTLSConfig configures global default WebSocket and HTTP transports using
+// buildTLSConfig.
+func setupTLSConfig(insecure bool) {
+	tlsConfig := buildTLSConfig(insecure)
 	websocket.DefaultDialer.TLSClientConfig = tlsConfig
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
 		t.TLSClientConfig = tlsConfig

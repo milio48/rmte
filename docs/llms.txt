@@ -16,8 +16,8 @@ RMTE connects a host machine to browsers, CLI TUI clients, headless automation (
 - `rmte` / `rmte share`: Outbound host session connecting to `wss://my.rmte.biz.id/ws-rmte` (or `--server-relay=...`).
 - `rmte serve --mode=standalone|hybrid|relay`: Run relay server (`standalone` = relay + local host only; `hybrid` = relay + local host + external hosts; `relay` = relay router only).
 - `rmte join`: Interactive CLI/TUI viewer.
-- `rmte exec -- <cmd>`: Headless remote command execution over E2EE with exit code propagation (`--bg` runs detached in a named tab; timeouts exit `124`).
-- `rmte mcp`: Stdio JSON-RPC 2.0 MCP server for local AI coding agents.
+- `rmte exec -- <cmd>`: Headless remote command execution over E2EE with exit code propagation (`--bg` runs detached in a named tab; timeouts exit `124`). Automatically falls back to HTTPS long-polling (`<ws-path>-poll/`) if WebSocket handshake fails (`RMTE_TRANSPORT=ws|https` to force).
+- `rmte mcp`: Stdio JSON-RPC 2.0 MCP server for local AI coding agents (shares automatic WebSocket → HTTPS polling fallback and `RMTE_TRANSPORT`).
 - `rmte stop <session_id|pid>`: Stop a background daemon started with `-q`.
 - `rmte update`: Self-update binary from GitHub releases (`checksums.txt` SHA-256 verified fail-closed).
 

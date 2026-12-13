@@ -72,10 +72,18 @@ func checkWSOrigin(r *http.Request) bool {
 	return false
 }
 
+// relayConn is the relay-side abstraction over a connected peer transport
+// (*SafeConn for WebSocket, *pollConn for HTTPS long-polling).
+type relayConn interface {
+	WriteMessage(messageType int, data []byte) error
+	WriteJSON(v interface{}) error
+	Close() error
+}
+
 type Session struct {
 	ID        string
 	Host      *SafeConn
-	Viewers   map[string]map[string]*SafeConn // viewerID -> connID -> Conn
+	Viewers   map[string]map[string]relayConn // viewerID -> connID -> Conn
 	AuthToken string                          // S4: password-derived token for access control
 	Mutex     sync.RWMutex
 
@@ -158,6 +166,7 @@ func runServer(cfg *ServeConfig) {
 	mux := http.NewServeMux()
 	mux.HandleFunc(cfg.WSPath, handleWS)
 	mux.HandleFunc(cfg.WSPath+"-proxy", handleWSProxy)
+	mux.HandleFunc(relayPollPrefixForWS(cfg.WSPath), handlePollHTTP)
 	mux.HandleFunc("/p/", handlePreviewHTTP)
 	if !cfg.NoWeb {
 		setupWebHandler(mux, cfg.WebPath, cfg.WSPath)
@@ -165,6 +174,7 @@ func runServer(cfg *ServeConfig) {
 	if cfg.AdminPass != "" {
 		setupAdminHandler(mux, cfg.AdminPath, cfg.AdminPass)
 	}
+	startPollSweeper()
 
 	bindHost := "127.0.0.1"
 	if cfg.Public {
@@ -369,7 +379,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			s = &Session{
 				ID:             sessionID,
 				Host:           conn,
-				Viewers:        make(map[string]map[string]*SafeConn),
+				Viewers:        make(map[string]map[string]relayConn),
 				AuthToken:      auth.AuthToken,
 				PreviewEnabled: auth.Preview,
 				ProxySecret:    proxySecret,
@@ -537,7 +547,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		// Start write queue before exposing conn in s.Viewers.
 		conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
 		if s.Viewers[viewerID] == nil {
-			s.Viewers[viewerID] = make(map[string]*SafeConn)
+			s.Viewers[viewerID] = make(map[string]relayConn)
 		}
 		s.Viewers[viewerID][connID] = conn
 		hostConnectedNow := s.Host != nil

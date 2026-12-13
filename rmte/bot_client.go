@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,7 +49,7 @@ func (pt *pendingTransfer) getStage() string {
 
 // BotClient provides a secure, headless viewer client for AI agents (MCP & CLI exec).
 type BotClient struct {
-	conn       *SafeConn
+	conn       botTransport
 	viewerID   string
 	sessionID  string
 	name       string
@@ -142,6 +143,14 @@ func (b *BotClient) notifyResync() {
 }
 
 func newBotClient(serverURL, sessionID, password, name string, insecure bool) (*BotClient, error) {
+	transportMode, err := resolveBotTransportMode()
+	if err != nil {
+		return nil, err
+	}
+	return newBotClientWithTransport(serverURL, sessionID, password, name, transportMode, insecure)
+}
+
+func newBotClientWithTransport(serverURL, sessionID, password, name, transportMode string, insecure bool) (*BotClient, error) {
 	if insecure {
 		setupTLSConfig(true)
 	}
@@ -163,9 +172,43 @@ func newBotClient(serverURL, sessionID, password, name string, insecure bool) (*
 	ctl := newCtlChannel(nil, sessionID, false)
 	ctl.onResync = bot.notifyResync
 
-	conn, err := dialAndAuthViewer(serverURL, sessionID, password, viewerID, name, ctl)
-	if err != nil {
-		return nil, fmt.Errorf("relay auth failed: %w", err)
+	var conn botTransport
+	switch transportMode {
+	case "", pollTransportAuto:
+		wsConn, wsErr := dialAndAuthViewer(serverURL, sessionID, password, viewerID, name, ctl)
+		if wsErr == nil {
+			conn = wsConn
+			break
+		}
+		if !errors.Is(wsErr, errWSHandshake) {
+			return nil, fmt.Errorf("relay auth failed: %w", wsErr)
+		}
+		pollConn, pollErr := connectPollClient(serverURL, sessionID, password, viewerID, name, ctl, insecure)
+		if pollErr == nil {
+			conn = pollConn
+			break
+		}
+		if errors.Is(pollErr, errPollUnsupported) {
+			return nil, fmt.Errorf("WebSocket handshake failed (%v) and relay does not support HTTPS polling (%v)", wsErr, pollErr)
+		}
+		return nil, fmt.Errorf("WebSocket handshake failed (%v); HTTPS polling fallback failed: %w", wsErr, pollErr)
+
+	case pollTransportWS:
+		wsConn, wsErr := dialAndAuthViewer(serverURL, sessionID, password, viewerID, name, ctl)
+		if wsErr != nil {
+			return nil, fmt.Errorf("relay auth failed: %w", wsErr)
+		}
+		conn = wsConn
+
+	case pollTransportHTTPS:
+		pollConn, pollErr := connectPollClient(serverURL, sessionID, password, viewerID, name, ctl, insecure)
+		if pollErr != nil {
+			return nil, fmt.Errorf("relay HTTPS poll failed: %w", pollErr)
+		}
+		conn = pollConn
+
+	default:
+		return nil, fmt.Errorf("invalid transport mode %q (use ws, https, or auto)", transportMode)
 	}
 	bot.conn = conn
 

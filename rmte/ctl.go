@@ -278,7 +278,21 @@ func isRelayPlaintextControl(msg map[string]interface{}) bool {
 // c's channel; plaintext is returned with authenticated=false so the caller
 // can apply isRelayPlaintextControl. Queued viewer messages are flushed on c
 // once the host epoch becomes known.
-func (c *SafeConn) readControl(data []byte) (msg map[string]interface{}, authenticated bool, err error) {
+// botTransport abstracts the client-side viewer transport (*SafeConn for
+// WebSocket, *pollClient for HTTPS long-polling).
+type botTransport interface {
+	ReadMessage() (messageType int, p []byte, err error)
+	WriteMessage(messageType int, data []byte) error
+	WriteJSON(v interface{}) error
+	Close() error
+	ctlChannel() *ctlChannel
+}
+
+func (c *SafeConn) ctlChannel() *ctlChannel {
+	return c.ctl
+}
+
+func openControlWithChannel(ctl *ctlChannel, data []byte, writeJSON func(interface{}) error) (msg map[string]interface{}, authenticated bool, err error) {
 	var outer ctlOuter
 	if err := json.Unmarshal(data, &outer); err != nil {
 		return nil, false, err
@@ -290,11 +304,11 @@ func (c *SafeConn) readControl(data []byte) (msg map[string]interface{}, authent
 		}
 		return plain, false, nil
 	}
-	if c.ctl == nil {
+	if ctl == nil {
 		return nil, false, errCtlMalformed
 	}
 
-	msg, flush, err := c.ctl.open(&outer)
+	msg, flush, err := ctl.open(&outer)
 	if msg != nil && outer.TargetConn != "" {
 		// Viewer->host: the relay-stamped sender id is how the host routes
 		// its reply. It is routing only, never authority.
@@ -304,9 +318,15 @@ func (c *SafeConn) readControl(data []byte) (msg map[string]interface{}, authent
 		return msg, false, err
 	}
 	for _, m := range flush {
-		_ = c.WriteJSON(m)
+		if writeJSON != nil {
+			_ = writeJSON(m)
+		}
 	}
 	return msg, true, nil
+}
+
+func (c *SafeConn) readControl(data []byte) (msg map[string]interface{}, authenticated bool, err error) {
+	return openControlWithChannel(c.ctl, data, c.WriteJSON)
 }
 
 // hostCtl is the host process's envelope channel; its stream id is the epoch.
@@ -353,8 +373,9 @@ func hostAcceptControl(conn *SafeConn, data []byte) (map[string]interface{}, boo
 // messages must be sealed; relay-originated status messages are allowed in
 // plaintext. Internal envelope bookkeeping (ctl_hello / ctl_resync) is
 // consumed here.
-func clientAcceptControl(conn *SafeConn, data []byte) (map[string]interface{}, bool) {
-	msg, authenticated, err := conn.readControl(data)
+func clientAcceptControl(conn botTransport, data []byte) (map[string]interface{}, bool) {
+	ctl := conn.ctlChannel()
+	msg, authenticated, err := openControlWithChannel(ctl, data, conn.WriteJSON)
 	if err != nil {
 		return nil, false
 	}
@@ -365,10 +386,10 @@ func clientAcceptControl(conn *SafeConn, data []byte) (map[string]interface{}, b
 	case ctlHelloAction:
 		return nil, false
 	case ctlResyncAction:
-		if conn.ctl != nil {
-			conn.ctl.mu.Lock()
-			cb := conn.ctl.onResync
-			conn.ctl.mu.Unlock()
+		if ctl != nil {
+			ctl.mu.Lock()
+			cb := ctl.onResync
+			ctl.mu.Unlock()
 			if cb != nil {
 				cb()
 			}
