@@ -29,10 +29,42 @@ func resetPollTestGlobals(t *testing.T) {
 	origHostConn := getHostConn()
 	origOpts := getHostOptions()
 	origBuf := getMaxBufferSize()
-	origExpiry := pollConnExpiry
-	origGrace := hostReconnectGracePeriod
+	origExpiry := getPollConnExpiry()
 
 	t.Cleanup(func() {
+		// Stop every active session timer and connection first so handleWS /
+		// AfterFunc goroutines exit cleanly before globals are restored.
+		sessionMu.Lock()
+		oldSessions := sessions
+		sessions = make(map[string]*Session)
+		sessionMu.Unlock()
+
+		for _, s := range oldSessions {
+			s.Mutex.Lock()
+			if s.ReconnectTimer != nil {
+				s.ReconnectTimer.Stop()
+				s.ReconnectTimer = nil
+			}
+			if s.Host != nil {
+				_ = s.Host.Close()
+				s.Host = nil
+			}
+			for _, conns := range s.Viewers {
+				for _, vc := range conns {
+					_ = vc.Close()
+				}
+			}
+			s.Mutex.Unlock()
+		}
+
+		wsHandlersWG.Wait()
+		pollUnregWG.Wait()
+		handleAIExecReset("", nil)
+
+		pollRegMu.Lock()
+		pollRegistry = make(map[string]*pollConn)
+		pollRegMu.Unlock()
+
 		serverCfg = origCfg
 		hostWorkDir = origHostWorkDir
 		hostSandbox = origHostSandbox
@@ -40,16 +72,7 @@ func resetPollTestGlobals(t *testing.T) {
 		setHostConn(origHostConn)
 		setHostOptions(origOpts)
 		setMaxBufferSize(origBuf)
-		pollConnExpiry = origExpiry
-		hostReconnectGracePeriod = origGrace
-
-		sessionMu.Lock()
-		sessions = make(map[string]*Session)
-		sessionMu.Unlock()
-
-		pollRegMu.Lock()
-		pollRegistry = make(map[string]*pollConn)
-		pollRegMu.Unlock()
+		setPollConnExpiry(origExpiry)
 	})
 }
 
@@ -81,6 +104,10 @@ func startPollTestMux(t *testing.T, maxViewers int, noCLI bool) (*httptest.Serve
 
 func startMockPollHost(t *testing.T, wsURL, sessionID, password, workDir string) (*SafeConn, chan struct{}, chan map[string]interface{}) {
 	t.Helper()
+	// Reset global [AI] tab so every test spawns its PTY cleanly inside workDir
+	// rather than reusing a previous test's deleted t.TempDir() CWD on Linux.
+	handleAIExecReset("", nil)
+
 	keys, err := deriveSessionKeys(password, sessionID)
 	if err != nil {
 		t.Fatalf("deriveSessionKeys: %v", err)
@@ -121,7 +148,7 @@ func startMockPollHost(t *testing.T, wsURL, sessionID, password, workDir string)
 		t.Fatalf("host auth failed: err=%v resp=%+v", err, hostAuthResp)
 	}
 
-	hostCtl = newCtlChannel(aesGCM, sessionID, true)
+	hostCtl = newCtlChannel(getAESGCM(), sessionID, true)
 	hostConn.ctl = hostCtl
 	setHostConn(hostConn)
 	announceHostEpoch(hostConn)
@@ -253,7 +280,13 @@ func TestResolveBotTransportModeAndDerivedURLs(t *testing.T) {
 	t.Setenv("RMTE_TRANSPORT", "")
 	m, err := resolveBotTransportMode()
 	if err != nil || m != pollTransportAuto {
-		t.Fatalf("expected auto, got mode=%q err=%v", m, err)
+		t.Fatalf("expected auto for unset, got mode=%q err=%v", m, err)
+	}
+
+	t.Setenv("RMTE_TRANSPORT", "auto")
+	m, err = resolveBotTransportMode()
+	if err != nil || m != pollTransportAuto {
+		t.Fatalf("expected auto for RMTE_TRANSPORT=auto, got mode=%q err=%v", m, err)
 	}
 
 	t.Setenv("RMTE_TRANSPORT", "ws")
@@ -386,7 +419,7 @@ func TestPollSendDedupeConflictMethodsAndBodyCap(t *testing.T) {
 	}
 
 	// Perform hello handshake so botCtl receives the host epoch before sealing ai_get_info.
-	botCtl := newCtlChannel(aesGCM, "pollsend1", false)
+	botCtl := newCtlChannel(getAESGCM(), "pollsend1", false)
 	helloMsg, err := botCtl.seal(map[string]interface{}{"type": "control", "action": ctlHelloAction})
 	if err != nil {
 		t.Fatalf("seal hello: %v", err)
@@ -516,7 +549,7 @@ func TestPollOverflowAndCloseUnderSessionMutexNoDeadlock(t *testing.T) {
 
 func TestPollSweepExpiredFreesSlotAndNotifiesHost(t *testing.T) {
 	resetPollTestGlobals(t)
-	pollConnExpiry = 50 * time.Millisecond
+	setPollConnExpiry(50 * time.Millisecond)
 	srv, wsURL := startPollTestMux(t, 1, false)
 	hostConn, hostDone, events := startMockPollHost(t, wsURL, "pollsweep", "pass1234", t.TempDir())
 	defer func() { _ = hostConn.Close(); <-hostDone }()
@@ -622,16 +655,41 @@ func TestPollMaxViewersNoCLIAndSessionClosedDrain(t *testing.T) {
 		t.Fatalf("expected 410 Gone after draining terminateSession notice, got %d", rTerm2.StatusCode)
 	}
 
-	// NoCLI=true rejects client=cli.
+	// NoCLI=true must reject ALL poll /auth requests: client="cli", omitted client, and client="web".
+	wsHandlersWG.Wait()
 	serverCfg.NoCLI = true
-	respNoCLI, err := http.Post(srv.URL+"/ws-rmte-poll/auth", "application/json", bytes.NewReader(auth2))
-	if err != nil {
-		t.Fatalf("NoCLI auth POST: %v", err)
-	}
-	noCLIBody, _ := io.ReadAll(respNoCLI.Body)
-	_ = respNoCLI.Body.Close()
-	if respNoCLI.StatusCode != http.StatusForbidden || !strings.Contains(string(noCLIBody), "CLI clients are disabled") {
-		t.Fatalf("expected 403 CLI disabled, got %d %s", respNoCLI.StatusCode, string(noCLIBody))
+	authNoClientField, _ := json.Marshal(map[string]string{
+		"type":       "auth",
+		"role":       "viewer",
+		"session_id": "pollcap1",
+		"viewer_id":  "v-noclient",
+		"auth_token": keys.authToken,
+	})
+	authSpoofWeb, _ := json.Marshal(map[string]string{
+		"type":       "auth",
+		"role":       "viewer",
+		"session_id": "pollcap1",
+		"viewer_id":  "v-webspoof",
+		"auth_token": keys.authToken,
+		"client":     "web",
+	})
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"client=cli", auth2},
+		{"no client field", authNoClientField},
+		{"client=web", authSpoofWeb},
+	} {
+		respNoCLI, err := http.Post(srv.URL+"/ws-rmte-poll/auth", "application/json", bytes.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("NoCLI (%s) auth POST: %v", tc.name, err)
+		}
+		noCLIBody, _ := io.ReadAll(respNoCLI.Body)
+		_ = respNoCLI.Body.Close()
+		if respNoCLI.StatusCode != http.StatusForbidden || !strings.Contains(string(noCLIBody), "CLI clients are disabled") {
+			t.Fatalf("NoCLI (%s) expected 403 CLI disabled, got %d %s", tc.name, respNoCLI.StatusCode, string(noCLIBody))
+		}
 	}
 }
 
@@ -932,7 +990,7 @@ func TestPollRelayConcurrencyLifecycleAndWireInvariants(t *testing.T) {
 	// 2. Concurrent /send (seq=2 + retry seq=2 + seq=3) serializes cleanly in order.
 	pc := getPollConn(connID)
 
-	botCtl := newCtlChannel(aesGCM, "polllife", false)
+	botCtl := newCtlChannel(getAESGCM(), "polllife", false)
 	helloMsg, _ := botCtl.seal(map[string]interface{}{"type": "control", "action": ctlHelloAction})
 	rHello, _ := doTestPollSend(t, srv.URL, connID, pollToken, 1, "text", helloMsg)
 	if rHello.StatusCode != http.StatusOK {
@@ -1137,5 +1195,41 @@ func TestPollClientRejectedSendPreservesSeqAndFatalPollCancels(t *testing.T) {
 	}
 	if err := pc2.WriteMessage(websocket.TextMessage, []byte(`{"type":"control","action":"ping","t":2}`)); !errors.Is(err, websocket.ErrCloseSent) {
 		t.Fatalf("expected cancelled transport (ErrCloseSent) after retry 502->413, got %v", err)
+	}
+}
+
+func TestPollAutoVsExplicitWSHandshakeTimeout(t *testing.T) {
+	resetPollTestGlobals(t)
+
+	// Server delays WS upgrade by 80ms: 30ms auto-style handshake timeout fails with errWSHandshake,
+	// while dialAndAuthViewer (rmte join / explicit ws) waits for upgrade and succeeds.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(80 * time.Millisecond)
+		handleWS(w, r)
+	}))
+	defer srv.Close()
+
+	serverCfg = &ServeConfig{
+		Mode:       modeHybrid,
+		WebPath:    "/",
+		WSPath:     "/ws-rmte",
+		MaxViewers: 50,
+	}
+	sessionMu.Lock()
+	sessions = make(map[string]*Session)
+	sessionMu.Unlock()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws-rmte"
+	ctlShort := newCtlChannel(nil, "slowws", false)
+	_, err := dialAndAuthViewerWithTimeout(wsURL, "slowws", "pass", "v-t", "joiner", ctlShort, 30*time.Millisecond)
+	if !errors.Is(err, errWSHandshake) {
+		t.Fatalf("expected errWSHandshake with short timeout, got: %v", err)
+	}
+
+	// Now with host online, explicit dialAndAuthViewer (no 5s clamp) passes upgrade and reaches relay auth (session not found -> not errWSHandshake).
+	ctlLong := newCtlChannel(nil, "slowws", false)
+	_, err = dialAndAuthViewer(wsURL, "slowws", "pass", "v-t2", "joiner", ctlLong)
+	if err == nil || errors.Is(err, errWSHandshake) || !strings.Contains(err.Error(), "session not found") {
+		t.Fatalf("expected dialAndAuthViewer to complete slow upgrade and reach relay auth, got: %v", err)
 	}
 }

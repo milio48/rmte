@@ -30,7 +30,22 @@ const (
 	pollSweepInterval  = 15 * time.Second
 )
 
-var pollConnExpiry = 90 * time.Second
+var (
+	pollConnExpiryNs atomic.Int64
+	pollUnregWG      sync.WaitGroup
+)
+
+func init() {
+	pollConnExpiryNs.Store(int64(90 * time.Second))
+}
+
+func getPollConnExpiry() time.Duration {
+	return time.Duration(pollConnExpiryNs.Load())
+}
+
+func setPollConnExpiry(d time.Duration) {
+	pollConnExpiryNs.Store(int64(d))
+}
 
 type pollState int
 
@@ -185,7 +200,11 @@ func (pc *pollConn) WriteMessage(messageType int, data []byte) error {
 	if len(pc.queue) >= relayWriteQueueDepth || pc.queuedBytes+int64(len(cp)) > limitBytes {
 		pc.abortLocked()
 		pc.mu.Unlock()
-		go unregisterPollConn(pc)
+		pollUnregWG.Add(1)
+		go func() {
+			defer pollUnregWG.Done()
+			unregisterPollConn(pc)
+		}()
 		return errSlowConsumer
 	}
 	pc.lastSeq++
@@ -307,9 +326,10 @@ func sweepExpiredPollConns(now time.Time) {
 	}
 	pollRegMu.RUnlock()
 
+	expiry := getPollConnExpiry()
 	for _, pc := range candidates {
 		pc.mu.Lock()
-		expired := now.Sub(pc.lastSeen) > pollConnExpiry
+		expired := now.Sub(pc.lastSeen) > expiry
 		emptyDrained := pc.state == pollStateAborted || (pc.state == pollStateDraining && len(pc.queue) == 0 && now.Sub(pc.lastSeen) > pollSweepInterval)
 		if expired {
 			pc.abortLocked()
@@ -448,7 +468,9 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if serverCfg != nil && serverCfg.NoCLI && auth.Client == "cli" {
+	// Polling is exclusively used by headless/automated clients; a relay configured
+	// with --no-cli must reject all poll auth requests regardless of self-declared client.
+	if serverCfg != nil && serverCfg.NoCLI {
 		writePollJSONError(w, http.StatusForbidden, "CLI clients are disabled on this relay")
 		return
 	}

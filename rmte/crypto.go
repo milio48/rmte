@@ -17,10 +17,18 @@ import (
 )
 
 var (
-	aesGCM cipher.AEAD
+	cryptoMu sync.RWMutex
+	aesGCM   cipher.AEAD
 	// previewKey authenticates Web Preview tickets and cookies (HKDF subkey).
 	previewKey []byte
 )
+
+func getAESGCM() cipher.AEAD {
+	cryptoMu.RLock()
+	gcm := aesGCM
+	cryptoMu.RUnlock()
+	return gcm
+}
 
 // Password key derivation.
 //
@@ -99,8 +107,10 @@ func installSessionKeys(k *sessionKeys) error {
 	if err != nil {
 		return err
 	}
+	cryptoMu.Lock()
 	aesGCM = gcm
 	previewKey = append([]byte(nil), k.preview...)
+	cryptoMu.Unlock()
 	return nil
 }
 
@@ -129,15 +139,16 @@ func frameAAD(dir, tabID byte, transferID uint32) []byte {
 
 // encryptBinary frames a terminal message as [tabID][12-byte nonce][ciphertext].
 func encryptBinary(dir, tabID byte, plaintext []byte) ([]byte, error) {
-	if aesGCM == nil {
+	gcm := getAESGCM()
+	if gcm == nil {
 		return nil, errors.New("crypto not initialized")
 	}
-	nonce := make([]byte, aesGCM.NonceSize())
+	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
 
-	ciphertext := aesGCM.Seal(nil, nonce, plaintext, frameAAD(dir, tabID, 0))
+	ciphertext := gcm.Seal(nil, nonce, plaintext, frameAAD(dir, tabID, 0))
 
 	payload := make([]byte, 1+len(nonce)+len(ciphertext))
 	payload[0] = tabID
@@ -149,7 +160,8 @@ func encryptBinary(dir, tabID byte, plaintext []byte) ([]byte, error) {
 
 // decryptBinary opens a terminal frame that was sent in direction dir.
 func decryptBinary(dir byte, payload []byte) (byte, []byte, error) {
-	if aesGCM == nil {
+	gcm := getAESGCM()
+	if gcm == nil {
 		return 0, nil, errors.New("crypto not initialized")
 	}
 	if len(payload) < 1+12 {
@@ -160,7 +172,7 @@ func decryptBinary(dir byte, payload []byte) (byte, []byte, error) {
 	nonce := payload[1:13]
 	ciphertext := payload[13:]
 
-	plaintext, err := aesGCM.Open(nil, nonce, ciphertext, frameAAD(dir, tabID, 0))
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, frameAAD(dir, tabID, 0))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -173,15 +185,16 @@ func decryptBinary(dir byte, payload []byte) (byte, []byte, error) {
 // The transfer id lets concurrent file operations from different viewers
 // be told apart, since the relay broadcasts binary frames to every viewer.
 func encryptDataChannel(dir byte, transferID uint32, plaintext []byte) ([]byte, error) {
-	if aesGCM == nil {
+	gcm := getAESGCM()
+	if gcm == nil {
 		return nil, errors.New("crypto not initialized")
 	}
-	nonce := make([]byte, aesGCM.NonceSize())
+	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
 
-	ciphertext := aesGCM.Seal(nil, nonce, plaintext, frameAAD(dir, dataChannelTabID, transferID))
+	ciphertext := gcm.Seal(nil, nonce, plaintext, frameAAD(dir, dataChannelTabID, transferID))
 
 	out := make([]byte, 1+4+len(nonce)+len(ciphertext))
 	out[0] = dataChannelTabID
@@ -194,7 +207,8 @@ func encryptDataChannel(dir byte, transferID uint32, plaintext []byte) ([]byte, 
 
 // decryptDataChannel opens a file-channel frame that was sent in direction dir.
 func decryptDataChannel(dir byte, payload []byte) (uint32, []byte, error) {
-	if aesGCM == nil {
+	gcm := getAESGCM()
+	if gcm == nil {
 		return 0, nil, errors.New("crypto not initialized")
 	}
 	if len(payload) < 1+4+12 {
@@ -205,7 +219,7 @@ func decryptDataChannel(dir byte, payload []byte) (uint32, []byte, error) {
 	nonce := payload[5:17]
 	ciphertext := payload[17:]
 
-	plaintext, err := aesGCM.Open(nil, nonce, ciphertext, frameAAD(dir, dataChannelTabID, transferID))
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, frameAAD(dir, dataChannelTabID, transferID))
 	if err != nil {
 		return 0, nil, err
 	}

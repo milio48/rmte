@@ -175,7 +175,7 @@ func newBotClientWithTransport(serverURL, sessionID, password, name, transportMo
 	var conn botTransport
 	switch transportMode {
 	case "", pollTransportAuto:
-		wsConn, wsErr := dialAndAuthViewer(serverURL, sessionID, password, viewerID, name, ctl)
+		wsConn, wsErr := dialAndAuthViewerWithTimeout(serverURL, sessionID, password, viewerID, name, ctl, 5*time.Second)
 		if wsErr == nil {
 			conn = wsConn
 			break
@@ -988,10 +988,14 @@ func (b *BotClient) DownloadFile(remotePath, localPath string) error {
 	return nil
 }
 
-// Close closes the underlying WebSocket connection.
+// Close closes the underlying connection and waits for readLoop to exit.
 func (b *BotClient) Close() error {
+	var err error
 	if b.conn != nil {
-		return b.conn.Close()
+		err = b.conn.Close()
 	}
-	return nil
+	if b.closed != nil {
+		<-b.closed
+	}
+	return err
 }

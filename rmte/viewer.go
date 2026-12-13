@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -50,17 +51,26 @@ func deriveWSURL(rawServerURL string) (string, error) {
 }
 
 func dialAndAuthViewer(serverURL, sessionID, password, viewerID, displayName string, ctl *ctlChannel) (*SafeConn, error) {
+	return dialAndAuthViewerWithTimeout(serverURL, sessionID, password, viewerID, displayName, ctl, 0)
+}
+
+func dialAndAuthViewerWithTimeout(serverURL, sessionID, password, viewerID, displayName string, ctl *ctlChannel, handshakeTimeout time.Duration) (*SafeConn, error) {
 	wsURL, err := deriveWSURL(serverURL)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errWSHandshake, err)
 	}
 
 	dialer := *websocket.DefaultDialer
-	dialer.HandshakeTimeout = 5 * time.Second
-	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rawConn, resp, err := dialer.DialContext(dialCtx, wsURL, nil)
+	var rawConn *websocket.Conn
+	var resp *http.Response
+	if handshakeTimeout > 0 {
+		dialer.HandshakeTimeout = handshakeTimeout
+		dialCtx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+		defer cancel()
+		rawConn, resp, err = dialer.DialContext(dialCtx, wsURL, nil)
+	} else {
+		rawConn, resp, err = dialer.Dial(wsURL, nil)
+	}
 	if err != nil {
 		if resp != nil {
 			_ = resp.Body.Close()
@@ -80,7 +90,7 @@ func dialAndAuthViewer(serverURL, sessionID, password, viewerID, displayName str
 		_ = conn.Close()
 		return nil, err
 	}
-	ctl.setAEAD(aesGCM)
+	ctl.setAEAD(getAESGCM())
 
 	auth := map[string]string{
 		"type":             "auth",

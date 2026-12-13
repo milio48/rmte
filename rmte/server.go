@@ -144,6 +144,9 @@ var (
 	// nextConnSeq guarantees unique connection IDs even when wall-clock granularity
 	// returns identical UnixNano values on rapid consecutive connections (e.g. Windows).
 	nextConnSeq atomic.Uint64
+
+	// wsHandlersWG tracks active handleWS goroutines so tests can drain them cleanly.
+	wsHandlersWG sync.WaitGroup
 )
 
 // nextConnID returns a process-unique relay connection ID.
@@ -211,6 +214,9 @@ func runServer(cfg *ServeConfig) {
 }
 
 func handleWS(w http.ResponseWriter, r *http.Request) {
+	wsHandlersWG.Add(1)
+	defer wsHandlersWG.Done()
+
 	clientIP := getClientIP(r)
 	if isIPBanned(clientIP) {
 		http.Error(w, "Forbidden: IP address is banned on this relay", http.StatusForbidden)
@@ -589,11 +595,15 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Heartbeat goroutine
+	hbDone := make(chan struct{})
+	defer close(hbDone)
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
+			case <-hbDone:
+				return
 			case <-ticker.C:
 				if err := conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(10*time.Second)); err != nil {
 					return

@@ -36,16 +36,13 @@ func resolveBotTransportMode() (string, error) {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv("RMTE_TRANSPORT")))
 	switch raw {
 	case "", pollTransportAuto:
-		if raw == pollTransportAuto {
-			return "", fmt.Errorf("invalid RMTE_TRANSPORT=%q (use ws, https, or unset for automatic WebSocket + HTTPS polling fallback)", raw)
-		}
 		return pollTransportAuto, nil
 	case pollTransportWS:
 		return pollTransportWS, nil
 	case pollTransportHTTPS:
 		return pollTransportHTTPS, nil
 	default:
-		return "", fmt.Errorf("invalid RMTE_TRANSPORT=%q (use ws, https, or unset for automatic WebSocket + HTTPS polling fallback)", raw)
+		return "", fmt.Errorf("invalid RMTE_TRANSPORT=%q (use ws, https, auto, or unset for automatic WebSocket + HTTPS polling fallback)", raw)
 	}
 }
 
@@ -98,6 +95,7 @@ type pollClient struct {
 
 	msgCh       chan pollClientMsg
 	lastRecvSeq uint64
+	pollDone    chan struct{}
 
 	readErrMu sync.Mutex
 	readErr   error
@@ -138,7 +136,7 @@ func connectPollClient(serverURL, sessionID, password, viewerID, displayName str
 		return nil, err
 	}
 	if ctl != nil {
-		ctl.setAEAD(aesGCM)
+		ctl.setAEAD(getAESGCM())
 	}
 
 	var transport *http.Transport
@@ -243,6 +241,7 @@ func connectPollClient(serverURL, sessionID, password, viewerID, displayName str
 		baseCtx:    baseCtx,
 		cancel:     cancel,
 		msgCh:      make(chan pollClientMsg, 256),
+		pollDone:   make(chan struct{}),
 	}
 
 	go pc.pollLoop()
@@ -392,6 +391,7 @@ func parsePollErrorMsg(body []byte) string {
 }
 
 func (pc *pollClient) pollLoop() {
+	defer close(pc.pollDone)
 	defer close(pc.msgCh)
 	defer pc.cancel()
 
@@ -647,5 +647,8 @@ func (pc *pollClient) Close() error {
 			pc.transport.CloseIdleConnections()
 		}
 	})
+	if pc.pollDone != nil {
+		<-pc.pollDone
+	}
 	return nil
 }
