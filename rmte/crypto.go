@@ -30,6 +30,16 @@ func getAESGCM() cipher.AEAD {
 	return gcm
 }
 
+func getPreviewKey() []byte {
+	cryptoMu.RLock()
+	var k []byte
+	if previewKey != nil {
+		k = append([]byte(nil), previewKey...)
+	}
+	cryptoMu.RUnlock()
+	return k
+}
+
 // Password key derivation.
 //
 // master  = PBKDF2-HMAC-SHA256(password, salt = "rmte-kdf-v1:" + session id, 600000, 32)

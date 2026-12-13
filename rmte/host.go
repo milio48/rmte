@@ -439,7 +439,7 @@ func runHost(opts HostOptions) {
 	}
 
 	// From here on every control message to viewers is sealed.
-	hostCtl = newCtlChannel(aesGCM, authResp.SessionID, true)
+	hostCtl = newCtlChannel(getAESGCM(), authResp.SessionID, true)
 	conn.ctl = hostCtl
 	announceHostEpoch(conn)
 

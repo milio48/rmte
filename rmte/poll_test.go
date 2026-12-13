@@ -32,8 +32,8 @@ func resetPollTestGlobals(t *testing.T) {
 	origExpiry := getPollConnExpiry()
 
 	t.Cleanup(func() {
-		// Stop every active session timer and connection first so handleWS /
-		// AfterFunc goroutines exit cleanly before globals are restored.
+		// All scoped test servers and mock host workers have exited before this
+		// outer cleanup runs (LIFO), leaving only sweeper/registry state to reset.
 		sessionMu.Lock()
 		oldSessions := sessions
 		sessions = make(map[string]*Session)
@@ -45,19 +45,9 @@ func resetPollTestGlobals(t *testing.T) {
 				s.ReconnectTimer.Stop()
 				s.ReconnectTimer = nil
 			}
-			if s.Host != nil {
-				_ = s.Host.Close()
-				s.Host = nil
-			}
-			for _, conns := range s.Viewers {
-				for _, vc := range conns {
-					_ = vc.Close()
-				}
-			}
 			s.Mutex.Unlock()
 		}
 
-		wsHandlersWG.Wait()
 		pollUnregWG.Wait()
 		handleAIExecReset("", nil)
 
@@ -93,12 +83,40 @@ func startPollTestMux(t *testing.T, maxViewers int, noCLI bool) (*httptest.Serve
 	pollRegistry = make(map[string]*pollConn)
 	pollRegMu.Unlock()
 
+	var muxWSWG sync.WaitGroup
 	mux := http.NewServeMux()
-	mux.HandleFunc(serverCfg.WSPath, handleWS)
+	mux.HandleFunc(serverCfg.WSPath, func(w http.ResponseWriter, r *http.Request) {
+		muxWSWG.Add(1)
+		defer muxWSWG.Done()
+		handleWS(w, r)
+	})
 	mux.HandleFunc(relayPollPrefixForWS(serverCfg.WSPath), handlePollHTTP)
 
 	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		sessionMu.RLock()
+		for _, s := range sessions {
+			s.Mutex.Lock()
+			if s.ReconnectTimer != nil {
+				s.ReconnectTimer.Stop()
+				s.ReconnectTimer = nil
+			}
+			if s.Host != nil {
+				_ = s.Host.Close()
+			}
+			for _, conns := range s.Viewers {
+				for _, vc := range conns {
+					_ = vc.Close()
+				}
+			}
+			s.Mutex.Unlock()
+		}
+		sessionMu.RUnlock()
+
+		srv.Close()
+		muxWSWG.Wait()
+		pollUnregWG.Wait()
+	})
 	return srv, "ws" + strings.TrimPrefix(srv.URL, "http") + serverCfg.WSPath
 }
 
@@ -155,8 +173,10 @@ func startMockPollHost(t *testing.T, wsURL, sessionID, password, workDir string)
 
 	hostDone := make(chan struct{})
 	events := make(chan map[string]interface{}, 32)
+	var workersWG sync.WaitGroup
 	go func() {
 		defer close(hostDone)
+		defer workersWG.Wait()
 		for {
 			mt, data, err := hostConn.ReadMessage()
 			if err != nil {
@@ -191,18 +211,34 @@ func startMockPollHost(t *testing.T, wsURL, sessionID, password, workDir string)
 					})
 				case "req_read_file":
 					reqPath, _ := ctrl["path"].(string)
-					go handleReqReadFile(reqPath, targetConn, ctrlTransferID(ctrl), hostConn)
+					workersWG.Add(1)
+					go func() {
+						defer workersWG.Done()
+						handleReqReadFile(reqPath, targetConn, ctrlTransferID(ctrl), hostConn)
+					}()
 				case "prepare_save", "prepare_upload":
 					reqPath, _ := ctrl["path"].(string)
-					go handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), hostConn)
+					workersWG.Add(1)
+					go func() {
+						defer workersWG.Done()
+						handlePrepareSave(reqPath, targetConn, ctrlTransferID(ctrl), hostConn)
+					}()
 				case "ai_exec":
-					go handleAIExec(ctrl, hostConn)
+					workersWG.Add(1)
+					go func() {
+						defer workersWG.Done()
+						handleAIExec(ctrl, hostConn)
+					}()
 				case "ai_get_info":
 					handleAIGetInfo(targetConn, hostConn)
 				}
 			}
 		}
 	}()
+	t.Cleanup(func() {
+		_ = hostConn.Close()
+		<-hostDone
+	})
 	return hostConn, hostDone, events
 }
 
@@ -656,41 +692,43 @@ func TestPollMaxViewersNoCLIAndSessionClosedDrain(t *testing.T) {
 	}
 
 	// NoCLI=true must reject ALL poll /auth requests: client="cli", omitted client, and client="web".
-	wsHandlersWG.Wait()
-	serverCfg.NoCLI = true
-	authNoClientField, _ := json.Marshal(map[string]string{
-		"type":       "auth",
-		"role":       "viewer",
-		"session_id": "pollcap1",
-		"viewer_id":  "v-noclient",
-		"auth_token": keys.authToken,
-	})
-	authSpoofWeb, _ := json.Marshal(map[string]string{
-		"type":       "auth",
-		"role":       "viewer",
-		"session_id": "pollcap1",
-		"viewer_id":  "v-webspoof",
-		"auth_token": keys.authToken,
-		"client":     "web",
-	})
-	for _, tc := range []struct {
-		name string
-		body []byte
-	}{
-		{"client=cli", auth2},
-		{"no client field", authNoClientField},
-		{"client=web", authSpoofWeb},
-	} {
-		respNoCLI, err := http.Post(srv.URL+"/ws-rmte-poll/auth", "application/json", bytes.NewReader(tc.body))
-		if err != nil {
-			t.Fatalf("NoCLI (%s) auth POST: %v", tc.name, err)
+	t.Run("NoCLI", func(t *testing.T) {
+		resetPollTestGlobals(t)
+		srvNoCLI, _ := startPollTestMux(t, 1, true)
+		authNoClientField, _ := json.Marshal(map[string]string{
+			"type":       "auth",
+			"role":       "viewer",
+			"session_id": "pollcap1",
+			"viewer_id":  "v-noclient",
+			"auth_token": keys.authToken,
+		})
+		authSpoofWeb, _ := json.Marshal(map[string]string{
+			"type":       "auth",
+			"role":       "viewer",
+			"session_id": "pollcap1",
+			"viewer_id":  "v-webspoof",
+			"auth_token": keys.authToken,
+			"client":     "web",
+		})
+		for _, tc := range []struct {
+			name string
+			body []byte
+		}{
+			{"client=cli", auth2},
+			{"no client field", authNoClientField},
+			{"client=web", authSpoofWeb},
+		} {
+			respNoCLI, err := http.Post(srvNoCLI.URL+"/ws-rmte-poll/auth", "application/json", bytes.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("NoCLI (%s) auth POST: %v", tc.name, err)
+			}
+			noCLIBody, _ := io.ReadAll(respNoCLI.Body)
+			_ = respNoCLI.Body.Close()
+			if respNoCLI.StatusCode != http.StatusForbidden || !strings.Contains(string(noCLIBody), "CLI clients are disabled") {
+				t.Fatalf("NoCLI (%s) expected 403 CLI disabled, got %d %s", tc.name, respNoCLI.StatusCode, string(noCLIBody))
+			}
 		}
-		noCLIBody, _ := io.ReadAll(respNoCLI.Body)
-		_ = respNoCLI.Body.Close()
-		if respNoCLI.StatusCode != http.StatusForbidden || !strings.Contains(string(noCLIBody), "CLI clients are disabled") {
-			t.Fatalf("NoCLI (%s) expected 403 CLI disabled, got %d %s", tc.name, respNoCLI.StatusCode, string(noCLIBody))
-		}
-	}
+	})
 }
 
 func TestPollAuthErrorClassification(t *testing.T) {
@@ -1203,11 +1241,17 @@ func TestPollAutoVsExplicitWSHandshakeTimeout(t *testing.T) {
 
 	// Server delays WS upgrade by 80ms: 30ms auto-style handshake timeout fails with errWSHandshake,
 	// while dialAndAuthViewer (rmte join / explicit ws) waits for upgrade and succeeds.
+	var slowWSWG sync.WaitGroup
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowWSWG.Add(1)
+		defer slowWSWG.Done()
 		time.Sleep(80 * time.Millisecond)
 		handleWS(w, r)
 	}))
-	defer srv.Close()
+	t.Cleanup(func() {
+		srv.Close()
+		slowWSWG.Wait()
+	})
 
 	serverCfg = &ServeConfig{
 		Mode:       modeHybrid,

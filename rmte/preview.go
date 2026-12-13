@@ -178,11 +178,12 @@ func filterInternalCookies(req *http.Request) {
 
 // generatePreviewTicket creates an HMAC preview ticket using the derived preview subkey.
 func generatePreviewTicket(sessionID string, port int, expiresAt int64, nonce string) string {
-	if previewKey == nil {
+	key := getPreviewKey()
+	if key == nil {
 		return ""
 	}
 	// Derive subkey: HMAC(previewKey, "rmte-preview-subauth")
-	hKey := hmac.New(sha256.New, previewKey)
+	hKey := hmac.New(sha256.New, key)
 	hKey.Write([]byte("rmte-preview-subauth"))
 	subKey := hKey.Sum(nil)
 
@@ -195,7 +196,8 @@ func generatePreviewTicket(sessionID string, port int, expiresAt int64, nonce st
 
 // validatePreviewTicket validates a ticket string formatted as "expiresAt:nonce:sig".
 func validatePreviewTicket(sessionID string, port int, ticket string) bool {
-	if previewKey == nil || ticket == "" {
+	key := getPreviewKey()
+	if key == nil || ticket == "" {
 		return false
 	}
 	parts := strings.Split(ticket, ":")
@@ -212,7 +214,7 @@ func validatePreviewTicket(sessionID string, port int, ticket string) bool {
 		return false
 	}
 
-	hKey := hmac.New(sha256.New, previewKey)
+	hKey := hmac.New(sha256.New, key)
 	hKey.Write([]byte("rmte-preview-subauth"))
 	subKey := hKey.Sum(nil)
 
@@ -238,15 +240,20 @@ const (
 	previewCookieRenewAt = 15 * time.Minute
 )
 
-func previewCookieMAC(sessionID string, port int, expiresAt int64, nonce string) []byte {
-	h := hmac.New(sha256.New, previewKey)
+func previewCookieMACWithKey(key []byte, sessionID string, port int, expiresAt int64, nonce string) []byte {
+	h := hmac.New(sha256.New, key)
 	fmt.Fprintf(h, "rmte-cookie:%s:%d:%d:%s", sessionID, port, expiresAt, nonce)
 	return h.Sum(nil)
 }
 
+func previewCookieMAC(sessionID string, port int, expiresAt int64, nonce string) []byte {
+	return previewCookieMACWithKey(getPreviewKey(), sessionID, port, expiresAt, nonce)
+}
+
 // generatePreviewCookieValue issues a fresh, expiring cookie value.
 func generatePreviewCookieValue(sessionID string, port int) string {
-	if previewKey == nil {
+	key := getPreviewKey()
+	if key == nil {
 		return ""
 	}
 	nonce := make([]byte, 12)
@@ -255,12 +262,13 @@ func generatePreviewCookieValue(sessionID string, port int) string {
 	}
 	n := hex.EncodeToString(nonce)
 	exp := time.Now().Add(previewCookieTTL).Unix()
-	return fmt.Sprintf("%d.%s.%s", exp, n, hex.EncodeToString(previewCookieMAC(sessionID, port, exp, n)))
+	return fmt.Sprintf("%d.%s.%s", exp, n, hex.EncodeToString(previewCookieMACWithKey(key, sessionID, port, exp, n)))
 }
 
 // parsePreviewCookie returns the expiry of a valid, unexpired cookie.
 func parsePreviewCookie(sessionID string, port int, val string) (time.Time, bool) {
-	if previewKey == nil || val == "" {
+	key := getPreviewKey()
+	if key == nil || val == "" {
 		return time.Time{}, false
 	}
 	parts := strings.Split(val, ".")
@@ -272,7 +280,7 @@ func parsePreviewCookie(sessionID string, port int, val string) (time.Time, bool
 		return time.Time{}, false
 	}
 	mac, err := hex.DecodeString(parts[2])
-	if err != nil || !hmac.Equal(mac, previewCookieMAC(sessionID, port, exp, parts[1])) {
+	if err != nil || !hmac.Equal(mac, previewCookieMACWithKey(key, sessionID, port, exp, parts[1])) {
 		return time.Time{}, false
 	}
 	return time.Unix(exp, 0), true
