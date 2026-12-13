@@ -648,6 +648,22 @@ func TestBotClientIgnoresStaleExecResultAndTransferFMError(t *testing.T) {
 	}
 	defer bot.Close()
 
+	// Ensure host ctl_hello epoch is established before Call 1's 0ms timeout, so Call 1
+	// is never queued in ctl.queue behind Call 2 during flush.
+	epochDeadline := time.Now().Add(2 * time.Second)
+	for {
+		bot.conn.ctlChannel().mu.Lock()
+		hasEpoch := bot.conn.ctlChannel().epoch != ""
+		bot.conn.ctlChannel().mu.Unlock()
+		if hasEpoch {
+			break
+		}
+		if time.Now().After(epochDeadline) {
+			t.Fatal("timed out waiting for host epoch before Call 1")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	// 1. Call 1 triggers local deadline in ~50ms? BotClient adds 15s waitDuration, so simulate timeout with goroutine?
 	// No: send a direct ai_exec with mismatched request_id right before Call 2? Better: use real BotClient timeout by lowering nothing — just verify wait!
 	// Wait: BotClient waitDuration = (timeoutSec+15)*Second -> 16s! Let's instead inject stale response directly or set timeout?
