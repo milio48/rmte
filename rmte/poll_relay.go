@@ -56,17 +56,21 @@ type pollConn struct {
 	connID    string
 	sessionID string
 	viewerID  string
+	session   *Session
 	tokenHash [32]byte
 
-	mu          sync.Mutex
-	state       pollState
-	queue       []pollFrame
-	queuedBytes int64
-	lastSeq     uint64
-	lastAck     uint64
-	lastSendSeq uint64
-	lastSeen    time.Time
-	wakeCh      chan struct{}
+	sendMu sync.Mutex // serializes /send validation + host forwarding + seq commit
+
+	mu                 sync.Mutex
+	state              pollState
+	suppressDisconnect bool // set only on graceful server-initiated Close()
+	queue              []pollFrame
+	queuedBytes        int64
+	lastSeq            uint64
+	lastAck            uint64
+	lastSendSeq        uint64
+	lastSeen           time.Time
+	wakeCh             chan struct{}
 
 	unregOnce sync.Once
 }
@@ -168,7 +172,7 @@ func (pc *pollConn) WriteMessage(messageType int, data []byte) error {
 	if len(pc.queue) >= relayWriteQueueDepth || pc.queuedBytes+int64(len(cp)) > limitBytes {
 		pc.abortLocked()
 		pc.mu.Unlock()
-		go unregisterPollConn(pc, true)
+		go unregisterPollConn(pc)
 		return errSlowConsumer
 	}
 	pc.lastSeq++
@@ -195,6 +199,7 @@ func (pc *pollConn) WriteJSON(v interface{}) error {
 // (such as session_closed) remain readable on /poll until fetched or expired.
 func (pc *pollConn) Close() error {
 	pc.mu.Lock()
+	pc.suppressDisconnect = true
 	if pc.state == pollStateActive {
 		pc.state = pollStateDraining
 		pc.signalLocked()
@@ -204,18 +209,25 @@ func (pc *pollConn) Close() error {
 }
 
 // unregisterPollConn removes pc from the poll registry and Session.Viewers,
-// and optionally emits viewer_disconnected to the session host. Callers must
-// NEVER hold sessionMu or s.Mutex.
-func unregisterPollConn(pc *pollConn, notifyHost bool) {
+// and emits viewer_disconnected to the session host unless cleanup stems from
+// a graceful server/admin Close(). Callers must NEVER hold sessionMu or s.Mutex.
+func unregisterPollConn(pc *pollConn) {
 	if pc == nil {
 		return
 	}
 	pc.unregOnce.Do(func() {
 		deletePollConnFromRegistry(pc.connID)
 
-		sessionMu.RLock()
-		s := sessions[pc.sessionID]
-		sessionMu.RUnlock()
+		pc.mu.Lock()
+		suppress := pc.suppressDisconnect
+		pc.mu.Unlock()
+
+		s := pc.session
+		if s == nil {
+			sessionMu.RLock()
+			s = sessions[pc.sessionID]
+			sessionMu.RUnlock()
+		}
 		if s == nil {
 			return
 		}
@@ -241,7 +253,13 @@ func unregisterPollConn(pc *pollConn, notifyHost bool) {
 		}
 		fmt.Printf("Viewer %s disconnected from session %s (Conn: %s, HTTPS poll)\n", pc.viewerID, pc.sessionID, pc.connID)
 
-		if notifyHost && !hasOtherConn {
+		if !suppress && !hasOtherConn {
+			sessionMu.RLock()
+			curSess := sessions[pc.sessionID]
+			sessionMu.RUnlock()
+			if curSess != s {
+				return
+			}
 			s.Mutex.RLock()
 			hostConn := s.Host
 			s.Mutex.RUnlock()
@@ -280,14 +298,13 @@ func sweepExpiredPollConns(now time.Time) {
 		pc.mu.Lock()
 		expired := now.Sub(pc.lastSeen) > pollConnExpiry
 		emptyDrained := pc.state == pollStateAborted || (pc.state == pollStateDraining && len(pc.queue) == 0 && now.Sub(pc.lastSeen) > pollSweepInterval)
-		shouldNotify := pc.state != pollStateDraining && pc.state != pollStateAborted
 		if expired {
 			pc.abortLocked()
 		}
 		pc.mu.Unlock()
 
 		if expired || emptyDrained {
-			unregisterPollConn(pc, shouldNotify)
+			unregisterPollConn(pc)
 		}
 	}
 }
@@ -353,38 +370,42 @@ func handlePollHTTP(w http.ResponseWriter, r *http.Request) {
 func authenticatePollRequest(w http.ResponseWriter, r *http.Request) (*pollConn, bool) {
 	connID := strings.TrimSpace(r.Header.Get("X-RMTE-Conn"))
 	if connID == "" {
-		writePollJSONError(w, http.StatusUnauthorized, "missing X-RMTE-Conn header")
+		writePollJSONError(w, http.StatusForbidden, "missing X-RMTE-Conn header")
 		return nil, false
 	}
 
-	authz := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(authz) < 7 || !strings.EqualFold(authz[:7], "Bearer ") {
-		writePollJSONError(w, http.StatusUnauthorized, "missing or invalid Authorization bearer token")
-		return nil, false
-	}
-	token := strings.TrimSpace(authz[7:])
+	token := strings.TrimSpace(r.Header.Get("X-RMTE-Poll-Token"))
 	if token == "" {
-		writePollJSONError(w, http.StatusUnauthorized, "empty bearer token")
+		authz := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authz) >= 7 && strings.EqualFold(authz[:7], "Bearer ") {
+			token = strings.TrimSpace(authz[7:])
+		}
+	}
+	if token == "" {
+		writePollJSONError(w, http.StatusForbidden, "missing poll token")
 		return nil, false
 	}
 
 	pc := getPollConn(connID)
 	if pc == nil {
-		writePollJSONError(w, http.StatusUnauthorized, "invalid or expired poll connection")
+		writePollJSONError(w, http.StatusGone, "invalid or expired poll connection")
 		return nil, false
 	}
 
 	sum := sha256.Sum256([]byte(token))
 	if subtle.ConstantTimeCompare(sum[:], pc.tokenHash[:]) != 1 {
-		writePollJSONError(w, http.StatusUnauthorized, "invalid poll token")
+		writePollJSONError(w, http.StatusForbidden, "invalid poll token")
 		return nil, false
 	}
 	return pc, true
 }
 
 func handlePollAuth(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(relayPreAuthTimeout))
 	r.Body = http.MaxBytesReader(w, r.Body, relayPreAuthReadLimit)
 	rawBody, err := io.ReadAll(r.Body)
+	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -422,20 +443,6 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 	sessionID := auth.SessionID
 	viewerID := auth.ViewerID
 
-	sessionMu.RLock()
-	s, ok := sessions[sessionID]
-	sessionMu.RUnlock()
-	if !ok {
-		writePollJSONError(w, http.StatusForbidden, "session not found")
-		return
-	}
-
-	if s.AuthToken != "" && subtle.ConstantTimeCompare([]byte(auth.AuthToken), []byte(s.AuthToken)) != 1 {
-		writePollJSONError(w, http.StatusForbidden, "invalid password")
-		fmt.Printf("Viewer %s rejected (HTTPS poll): invalid auth token for session %s\n", viewerID, sessionID)
-		return
-	}
-
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		writePollJSONError(w, http.StatusInternalServerError, "failed to allocate poll token")
@@ -446,12 +453,25 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 	connID := nextConnID()
 	pc := newPollConn(connID, sessionID, viewerID, tokenHash)
 
-	startPollSweeper()
-	registerPollConn(pc)
-
 	maxViewers := maxViewersPerSession
 	if serverCfg != nil {
 		maxViewers = serverCfg.MaxViewers
+	}
+
+	// Hold sessionMu.RLock across s.Mutex.Lock registration so terminateSession /
+	// grace expiry cannot delete s from sessions between lookup and insert.
+	sessionMu.RLock()
+	s, ok := sessions[sessionID]
+	if !ok {
+		sessionMu.RUnlock()
+		writePollJSONError(w, http.StatusForbidden, "session not found")
+		return
+	}
+	if s.AuthToken != "" && subtle.ConstantTimeCompare([]byte(auth.AuthToken), []byte(s.AuthToken)) != 1 {
+		sessionMu.RUnlock()
+		writePollJSONError(w, http.StatusForbidden, "invalid password")
+		fmt.Printf("Viewer %s rejected (HTTPS poll): invalid auth token for session %s\n", viewerID, sessionID)
+		return
 	}
 
 	s.Mutex.Lock()
@@ -462,17 +482,22 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 		}
 		if totalConns >= maxViewers {
 			s.Mutex.Unlock()
-			deletePollConnFromRegistry(connID)
+			sessionMu.RUnlock()
 			writePollJSONError(w, http.StatusForbidden, "session full")
 			return
 		}
 	}
+	pc.session = s
 	if s.Viewers[viewerID] == nil {
 		s.Viewers[viewerID] = make(map[string]relayConn)
 	}
 	s.Viewers[viewerID][connID] = pc
 	hostConnectedNow := s.Host != nil
 	s.Mutex.Unlock()
+	sessionMu.RUnlock()
+
+	startPollSweeper()
+	registerPollConn(pc)
 
 	fmt.Printf("Viewer %s connected via HTTPS poll to session %s (Conn: %s, Protocol: %s)\n", viewerID, sessionID, connID, auth.ProtocolVersion)
 
@@ -501,12 +526,15 @@ func handlePollSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	xType := strings.ToLower(strings.TrimSpace(r.Header.Get("X-RMTE-Type")))
+	xType := strings.ToLower(strings.TrimSpace(r.Header.Get("X-RMTE-Frame-Type")))
+	if xType == "" {
+		xType = strings.ToLower(strings.TrimSpace(r.Header.Get("X-RMTE-Type")))
+	}
 	if xType == "" {
 		xType = "text"
 	}
 	if xType != "text" && xType != "binary" {
-		writePollJSONError(w, http.StatusBadRequest, "invalid X-RMTE-Type")
+		writePollJSONError(w, http.StatusBadRequest, "invalid X-RMTE-Frame-Type")
 		return
 	}
 
@@ -522,6 +550,11 @@ func handlePollSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Serialize per-connection send forwarding + lastSendSeq commit so a retried
+	// request N can never return a spurious dedupe ACK before original N forwards.
+	pc.sendMu.Lock()
+	defer pc.sendMu.Unlock()
+
 	pc.mu.Lock()
 	if pc.state != pollStateActive {
 		pc.mu.Unlock()
@@ -534,6 +567,7 @@ func handlePollSend(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"ack_seq": seq,
 			"ok":      true,
 			"seq":     seq,
 			"deduped": true,
@@ -545,56 +579,70 @@ func handlePollSend(w http.ResponseWriter, r *http.Request) {
 		writePollJSONError(w, http.StatusConflict, "out-of-order X-RMTE-Seq")
 		return
 	}
-	pc.lastSendSeq = seq
+	owningSess := pc.session
 	pc.mu.Unlock()
 
 	sessionMu.RLock()
-	s := sessions[pc.sessionID]
+	curSess := sessions[pc.sessionID]
 	sessionMu.RUnlock()
+	if owningSess == nil || curSess != owningSess {
+		pc.abort()
+		unregisterPollConn(pc)
+		writePollJSONError(w, http.StatusGone, "session closed")
+		return
+	}
 
-	if s != nil {
-		msgLen := uint64(len(body))
-		atomic.AddUint64(&s.BytesRx, msgLen)
+	msgLen := uint64(len(body))
+	atomic.AddUint64(&owningSess.BytesRx, msgLen)
 
-		if xType == "binary" {
-			if len(body) > 0 && body[0] == 255 {
-				atomic.AddUint64(&s.FileBytes, msgLen)
-			}
-			s.Mutex.RLock()
-			hostConn := s.Host
-			s.Mutex.RUnlock()
-			if hostConn != nil {
-				_ = hostConn.WriteMessage(websocket.BinaryMessage, body)
-				atomic.AddUint64(&s.BytesTx, msgLen)
-			}
-		} else {
-			var ctrl map[string]interface{}
-			if err := json.Unmarshal(body, &ctrl); err == nil {
-				if msgType, _ := ctrl["type"].(string); msgType == ctlEnvelopeType {
-					ctrl["target_conn"] = pc.connID
-					s.Mutex.RLock()
-					hostConn := s.Host
-					s.Mutex.RUnlock()
-					if hostConn != nil {
-						newData, _ := json.Marshal(ctrl)
-						_ = hostConn.WriteMessage(websocket.TextMessage, newData)
-					}
-				} else if action, _ := ctrl["action"].(string); action == "ping" {
-					_ = pc.WriteJSON(map[string]interface{}{
-						"type":   "control",
-						"action": "pong",
-						"t":      ctrl["t"],
-					})
+	if xType == "binary" {
+		if len(body) > 0 && body[0] == 255 {
+			atomic.AddUint64(&owningSess.FileBytes, msgLen)
+		}
+		owningSess.Mutex.RLock()
+		hostConn := owningSess.Host
+		owningSess.Mutex.RUnlock()
+		if hostConn != nil {
+			_ = hostConn.WriteMessage(websocket.BinaryMessage, body)
+			atomic.AddUint64(&owningSess.BytesTx, msgLen)
+		}
+	} else {
+		var ctrl map[string]interface{}
+		if err := json.Unmarshal(body, &ctrl); err == nil {
+			if msgType, _ := ctrl["type"].(string); msgType == ctlEnvelopeType {
+				ctrl["target_conn"] = pc.connID
+				owningSess.Mutex.RLock()
+				hostConn := owningSess.Host
+				owningSess.Mutex.RUnlock()
+				if hostConn != nil {
+					newData, _ := json.Marshal(ctrl)
+					_ = hostConn.WriteMessage(websocket.TextMessage, newData)
 				}
+			} else if action, _ := ctrl["action"].(string); action == "ping" {
+				_ = pc.WriteJSON(map[string]interface{}{
+					"type":   "control",
+					"action": "pong",
+					"t":      ctrl["t"],
+				})
 			}
 		}
 	}
 
+	pc.mu.Lock()
+	if pc.state != pollStateActive {
+		pc.mu.Unlock()
+		writePollJSONError(w, http.StatusGone, "poll connection closed")
+		return
+	}
+	pc.lastSendSeq = seq
+	pc.mu.Unlock()
+
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"ok":  true,
-		"seq": seq,
+		"ack_seq": seq,
+		"ok":      true,
+		"seq":     seq,
 	})
 }
 
@@ -638,7 +686,7 @@ func handlePollFetch(w http.ResponseWriter, r *http.Request) {
 		after = v
 	}
 
-	waitSec := 0
+	waitSec := 20
 	if waitStr := strings.TrimSpace(r.URL.Query().Get("wait")); waitStr != "" {
 		v, err := strconv.Atoi(waitStr)
 		if err != nil {
@@ -671,7 +719,7 @@ func handlePollFetch(w http.ResponseWriter, r *http.Request) {
 
 		if pc.state == pollStateAborted {
 			pc.mu.Unlock()
-			unregisterPollConn(pc, false)
+			unregisterPollConn(pc)
 			writePollJSONError(w, http.StatusGone, "poll connection closed")
 			return
 		}
@@ -692,7 +740,7 @@ func handlePollFetch(w http.ResponseWriter, r *http.Request) {
 
 		if pc.state == pollStateDraining {
 			pc.mu.Unlock()
-			unregisterPollConn(pc, false)
+			unregisterPollConn(pc)
 			writePollJSONError(w, http.StatusGone, "session closed")
 			return
 		}
@@ -748,7 +796,7 @@ func handlePollClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pc.abort()
-	unregisterPollConn(pc, true)
+	unregisterPollConn(pc)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }

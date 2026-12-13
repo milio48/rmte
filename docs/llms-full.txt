@@ -1,6 +1,6 @@
 # RMTE Full Reference (v0.8.1)
 
-RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, headless execution tool, and Model Context Protocol (MCP) gateway using AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets.
+RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, headless execution tool, and Model Context Protocol (MCP) gateway using AES-GCM 256-bit End-to-End Encryption (E2EE) (hosts/viewers use outbound WebSockets; `rmte exec` and `rmte mcp` automatically fall back to `<ws-path>-poll/` E2EE HTTPS long-polling on blocked WebSockets).
 
 Default public relay: `wss://my.rmte.biz.id/ws-rmte`
 Website: https://rmte.biz.id
@@ -231,7 +231,7 @@ Cursor / Antigravity / generic CLI args config:
 
 ## 7. Security Model & FAQ
 
-- **Encryption & Trust Boundary**: Keys derive from session password via PBKDF2-HMAC-SHA256 (600,000 iterations, salt `"rmte-kdf-v1:" + lower(session_id)`) + HKDF into `enc`, `auth`, and `preview` subkeys. Terminal binary frames, Tab 255 file frames, and sealed JSON control envelopes (with per-sender sequence numbers and host epoch) use AES-256-GCM. However, the relay serves the Web UI (`app.js`) and proxies unencrypted Web Preview HTTP traffic (`/p/...`), so run a self-hosted relay for sensitive browser sessions or use CLI/MCP clients (`join`, `exec`, `mcp`).
+- **Encryption & Trust Boundary**: Keys derive from session password via PBKDF2-HMAC-SHA256 (600,000 iterations, salt `"rmte-kdf-v1:" + lower(session_id)`) + HKDF into `enc`, `auth`, and `preview` subkeys. Terminal binary frames, Tab 255 file frames, and sealed JSON control envelopes (with per-sender sequence numbers and host epoch) use AES-256-GCM across both WebSocket and HTTPS long-polling bot transports (polling holds only a transient in-memory ciphertext mailbox deleted upon ACK or 90s expiry). However, the relay serves the Web UI (`app.js`) and proxies unencrypted Web Preview HTTP traffic (`/p/...`), so run a self-hosted relay for sensitive browser sessions or use CLI/MCP clients (`join`, `exec`, `mcp`).
 - **Relay DoS & Burst Resilience**: Pre-auth WS frames capped at 64 KB; post-auth frames capped at `2 * max-buffer + 1` MB (`--max-buffer=0` means 256 MB). Host coalesces terminal output bursts (`16ms` / `32KB`) prior to E2EE encryption, and each relay connection maintains a non-blocking `1024`-frame write queue with a 15-second write deadline.
 - **`--sandbox` Scope**: `--sandbox` restricts File Explorer, file transfers, and MCP file tools (`--dir` canonical + symlink-checked), NOT shell commands run inside `rmte exec` or interactive terminal tabs. Use Docker/VMs for full OS process isolation.
 - **Same session ID behavior**: Relay rejects a second distinct host process (`HostInstanceID`) using an active session ID, while permitting the same host or a restarted host with matching credentials to reconnect during the 120-second grace period; local per-session lock prevents duplicate daemon starts with the same ID and binary path.

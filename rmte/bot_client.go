@@ -185,6 +185,7 @@ func newBotClientWithTransport(serverURL, sessionID, password, name, transportMo
 		}
 		pollConn, pollErr := connectPollClient(serverURL, sessionID, password, viewerID, name, ctl, insecure)
 		if pollErr == nil {
+			fmt.Fprintln(os.Stderr, "[RMTE] WebSocket handshake failed; using HTTPS polling fallback")
 			conn = pollConn
 			break
 		}

@@ -27,7 +27,7 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
 * **AI Agent Gateway & Model Context Protocol (MCP) (`🤖`):**
   * Direct zero-dependency **Model Context Protocol (MCP)** integration over stdio (`rmte mcp`) enabling local AI coding agents (Claude Desktop, Cursor, Claude Code, Antigravity) to work directly inside remote locked-down hosts/containers.
   * 11 built-in MCP tools: `rmte_exec`, `rmte_read_file`, `rmte_write_file`, `rmte_upload_file`, `rmte_download_file`, `rmte_list_files`, `rmte_get_info`, `rmte_mkdir`, `rmte_delete_file`, `rmte_rename_file`, and `rmte_reset_ai_tab`.
-  * **Headless CLI Execution (`rmte exec`)**: Execute remote commands from local shell scripts and receive exact exit codes and clean stdout/stderr over E2EE.
+  * **Headless CLI Execution (`rmte exec`)**: Execute remote commands from local shell scripts and receive exact exit codes and clean stdout/stderr over E2EE — both `exec` and `mcp` include automatic **HTTPS long-polling fallback** when WebSocket upgrades are blocked by proxies or strict egress sandboxes.
   * **Read-Only Human Spectator Protection**: Live visual feedback of AI commands in the Web IDE without allowing human spectators to disrupt the AI's PTY.
 * **Embedded Web Browser Preview (`🌐`):**
   * Built-in mini-browser directly inside the Web IDE tab bar, allowing developers to test local web apps (Vite, Next.js, React, Bun, Python, Dufs, Go, etc.) without leaving RMTE.
@@ -337,7 +337,7 @@ Start the host session with `--allow-exec`:
 > - **Non-Interactive Stdin**: Executed commands run non-interactively (stdin is non-interactive; commands requiring input should accept CLI flags or environment variables).
 
 #### 2. Headless CLI Execution (`rmte exec`):
-Run remote commands from local shell scripts and propagate exit codes (automatically falls back to HTTPS long-polling `<ws-path>-poll/` if a proxy blocks WebSocket upgrades; override with `RMTE_TRANSPORT=ws|https`):
+Connections try WebSocket first and automatically fall back to E2EE HTTPS long-polling (`<ws-path>-poll/`) when WebSocket upgrades are blocked (auth rejections such as wrong passwords fail immediately without fallback; set `RMTE_TRANSPORT=ws|https` to force one transport — there is no extra CLI flag). Run remote commands from local shell scripts and propagate exit codes:
 ```bash
 # Execute command and return remote exit code:
 ./rmte exec --id="session_id" --pass="secret" -- "uname -a"
@@ -477,7 +477,7 @@ Runs one shell command on a host started with `--allow-exec`, prints its output 
 
 | Flag & Aliases | Default Value | Description |
 | :--- | :--- | :--- |
-| `--server-relay`, `--server` | `wss://my.rmte.biz.id/ws-rmte` | Relay WebSocket URL. |
+| `--server-relay`, `--server` | `wss://my.rmte.biz.id/ws-rmte` | Relay URL (`wss://`, `ws://`, `https://`, or `http://`). Automatically falls back to `<ws-path>-poll/` HTTPS polling if WS upgrade fails. |
 | `--id` | *Required* | Session ID of the target host. |
 | `--pass`, `--password` | *Required* | Session password (or `--pass-file` / `RMTE_PASS`). |
 | `--pass-file` | *Disabled (empty)* | Read the password from a local file. |
@@ -493,7 +493,7 @@ Starts a stdio JSON-RPC 2.0 Model Context Protocol server so AI agents (Claude D
 
 | Flag & Aliases | Default Value | Description |
 | :--- | :--- | :--- |
-| `--server-relay`, `--server` | `wss://my.rmte.biz.id/ws-rmte` | Relay WebSocket URL. |
+| `--server-relay`, `--server` | `wss://my.rmte.biz.id/ws-rmte` | Relay URL (`wss://`, `ws://`, `https://`, or `http://`). Automatically falls back to `<ws-path>-poll/` HTTPS polling if WS upgrade fails. |
 | `--id` | *Required* | Session ID of the target host. |
 | `--pass`, `--password` | *Required* | Session password (or `--pass-file` / `RMTE_PASS`). |
 | `--pass-file` | *Disabled (empty)* | Read the password from a local file. |

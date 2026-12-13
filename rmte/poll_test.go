@@ -598,7 +598,7 @@ func TestPollMaxViewersNoCLIAndSessionClosedDrain(t *testing.T) {
 		t.Fatalf("expected 410 Gone after draining queue, got %d", r2.StatusCode)
 	}
 
-	// Admin terminateSession closes remaining poll connections -> 410 Gone.
+	// Admin terminateSession queues session_closed then drains to 410 Gone.
 	cTerminate, tokTerminate := func() (string, string) {
 		sessionMu.RLock()
 		s := sessions["pollcap1"]
@@ -611,9 +611,15 @@ func TestPollMaxViewersNoCLIAndSessionClosedDrain(t *testing.T) {
 	if !terminateSession("pollcap1") {
 		t.Fatal("terminateSession returned false")
 	}
-	rTerm, _ := doTestPollFetch(t, srv.URL, cTerminate, tokTerminate, 0, 0)
-	if rTerm.StatusCode != http.StatusGone {
-		t.Fatalf("expected 410 Gone after terminateSession, got %d", rTerm.StatusCode)
+	rTerm1, termBody := doTestPollFetch(t, srv.URL, cTerminate, tokTerminate, 0, 0)
+	if rTerm1.StatusCode != http.StatusOK || !bytes.Contains(termBody, []byte("session_closed")) {
+		t.Fatalf("expected session_closed before 410 after terminateSession, got status=%d body=%q", rTerm1.StatusCode, string(termBody))
+	}
+	var termSeq uint64
+	_, _ = fmt.Sscan(rTerm1.Header.Get("X-RMTE-Ack-Max"), &termSeq)
+	rTerm2, _ := doTestPollFetch(t, srv.URL, cTerminate, tokTerminate, termSeq, 0)
+	if rTerm2.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone after draining terminateSession notice, got %d", rTerm2.StatusCode)
 	}
 
 	// NoCLI=true rejects client=cli.
@@ -893,5 +899,193 @@ func TestPollDroppedSendRetryDedupeConcurrentWriteAndResync(t *testing.T) {
 	outAfter, codeAfter, err := bot.ExecCommand("echo after-reconnect", 10, false, "")
 	if err != nil || codeAfter != 0 || !strings.Contains(outAfter, "after-reconnect") {
 		t.Fatalf("exec after host reconnect failed: code=%d err=%v out=%q", codeAfter, err, outAfter)
+	}
+}
+
+func TestPollRelayConcurrencyLifecycleAndWireInvariants(t *testing.T) {
+	resetPollTestGlobals(t)
+	srv, wsURL := startPollTestMux(t, 50, false)
+	keys, _ := deriveSessionKeys("pass1234", "polllife")
+
+	// 1. Unknown connID -> 410 Gone; bad X-RMTE-Poll-Token -> 403 Forbidden.
+	hostConn, hostDone, events := startMockPollHost(t, wsURL, "polllife", "pass1234", t.TempDir())
+	connID, pollToken := doTestPollAuth(t, srv.URL, "polllife", "v-life", keys.authToken)
+
+	reqUnknown, _ := http.NewRequest(http.MethodGet, srv.URL+"/ws-rmte-poll/poll?after=0&wait=0", nil)
+	reqUnknown.Header.Set("X-RMTE-Conn", "c-missing")
+	reqUnknown.Header.Set("X-RMTE-Poll-Token", pollToken)
+	rUnk, _ := http.DefaultClient.Do(reqUnknown)
+	_ = rUnk.Body.Close()
+	if rUnk.StatusCode != http.StatusGone {
+		t.Fatalf("unknown connID expected 410 Gone, got %d", rUnk.StatusCode)
+	}
+
+	reqBadTok, _ := http.NewRequest(http.MethodGet, srv.URL+"/ws-rmte-poll/poll?after=0&wait=0", nil)
+	reqBadTok.Header.Set("X-RMTE-Conn", connID)
+	reqBadTok.Header.Set("X-RMTE-Poll-Token", "deadbeef")
+	rBad, _ := http.DefaultClient.Do(reqBadTok)
+	_ = rBad.Body.Close()
+	if rBad.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad poll token expected 403 Forbidden, got %d", rBad.StatusCode)
+	}
+
+	// 2. Concurrent /send (seq=2 + retry seq=2 + seq=3) serializes cleanly in order.
+	pc := getPollConn(connID)
+
+	botCtl := newCtlChannel(aesGCM, "polllife", false)
+	helloMsg, _ := botCtl.seal(map[string]interface{}{"type": "control", "action": ctlHelloAction})
+	rHello, _ := doTestPollSend(t, srv.URL, connID, pollToken, 1, "text", helloMsg)
+	if rHello.StatusCode != http.StatusOK {
+		t.Fatalf("hello send failed: %d", rHello.StatusCode)
+	}
+	var ackSeq uint64
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rP, bP := doTestPollFetch(t, srv.URL, connID, pollToken, ackSeq, 1)
+		if rP.StatusCode == http.StatusOK {
+			batch, _ := parsePollBatch(bP)
+			for _, f := range batch {
+				if f.seq > ackSeq {
+					ackSeq = f.seq
+				}
+				var outer ctlOuter
+				if json.Unmarshal(f.data, &outer) == nil && outer.Type == ctlEnvelopeType {
+					_, _, _ = botCtl.open(&outer)
+				}
+			}
+			botCtl.mu.Lock()
+			okEpoch := botCtl.epoch != ""
+			botCtl.mu.Unlock()
+			if okEpoch {
+				break
+			}
+		}
+	}
+
+	msg2, _ := botCtl.seal(map[string]interface{}{"type": "control", "action": "ai_get_info"})
+	msg3, _ := botCtl.seal(map[string]interface{}{"type": "control", "action": "ai_get_info"})
+	var sendWG sync.WaitGroup
+	sendWG.Add(3)
+	go func() { defer sendWG.Done(); _, _ = doTestPollSend(t, srv.URL, connID, pollToken, 2, "text", msg2) }()
+	go func() { defer sendWG.Done(); _, _ = doTestPollSend(t, srv.URL, connID, pollToken, 2, "text", msg2) }()
+	go func() {
+		defer sendWG.Done()
+		time.Sleep(10 * time.Millisecond)
+		_, _ = doTestPollSend(t, srv.URL, connID, pollToken, 3, "text", msg3)
+	}()
+	sendWG.Wait()
+
+	// Drain ai_get_info -> must reach host strictly twice (never 3).
+	gotInfo := 0
+	for len(events) > 0 || gotInfo < 2 {
+		select {
+		case ev := <-events:
+			if ev["action"] == "ai_get_info" {
+				gotInfo++
+			}
+		case <-time.After(300 * time.Millisecond):
+			goto doneInfoCount
+		}
+	}
+doneInfoCount:
+	if gotInfo != 2 {
+		t.Fatalf("expected 2 ai_get_info executions across retry+seq3, got %d", gotInfo)
+	}
+
+	// 3. Overflow abort + competing unregisterPollConn from /poll must still emit viewer_disconnected.
+	for i := 0; i < relayWriteQueueDepth+1; i++ {
+		_ = pc.WriteMessage(websocket.TextMessage, []byte("fill"))
+	}
+	unregisterPollConn(pc) // call synchronously before background goroutine; suppressDisconnect must be false!
+	gotDisc := false
+	discDeadline := time.After(2 * time.Second)
+	for !gotDisc {
+		select {
+		case ev := <-events:
+			if ev["action"] == "viewer_disconnected" && ev["viewer_id"] == "v-life" {
+				gotDisc = true
+			}
+		case <-discDeadline:
+			t.Fatal("expected viewer_disconnected even when unregisterPollConn raced overflow")
+		}
+	}
+
+	// 4. Terminated then replaced session ID rejects old poll token with 410 and does not forward.
+	connOld, tokOld := doTestPollAuth(t, srv.URL, "polllife", "v-old", keys.authToken)
+	if !terminateSession("polllife") {
+		t.Fatal("terminateSession failed")
+	}
+	<-hostDone
+	_ = hostConn.Close()
+
+	// Replace with fresh session reusing same ID "polllife".
+	hostConnNew, hostDoneNew, eventsNew := startMockPollHost(t, wsURL, "polllife", "pass1234", t.TempDir())
+	defer func() { _ = hostConnNew.Close(); <-hostDoneNew }()
+
+	rStale, _ := doTestPollSend(t, srv.URL, connOld, tokOld, 1, "text", msg2)
+	if rStale.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone for terminated-then-replaced session, got %d", rStale.StatusCode)
+	}
+	select {
+	case ev := <-eventsNew:
+		if ev["action"] == "ai_get_info" {
+			t.Fatal("stale poll connection leaked message into replacement session")
+		}
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestPollClientRejectedSendPreservesSeqAndFatalPollCancels(t *testing.T) {
+	resetPollTestGlobals(t)
+	_, wsURL := startPollTestMux(t, 50, false)
+	hostConn, hostDone, _ := startMockPollHost(t, wsURL, "pollcli2", "pass1234", t.TempDir())
+	defer func() { _ = hostConn.Close(); <-hostDone }()
+
+	var force413 atomic.Bool
+	var force403Poll atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws-rmte-poll/send" && force413.Swap(false) {
+			writePollJSONError(w, http.StatusRequestEntityTooLarge, "too large")
+			return
+		}
+		if r.URL.Path == "/ws-rmte-poll/poll" && force403Poll.Load() {
+			writePollJSONError(w, http.StatusForbidden, "blocked")
+			return
+		}
+		handlePollHTTP(w, r)
+	}))
+	defer proxy.Close()
+
+	t.Setenv("RMTE_TRANSPORT", "https")
+	bot, err := newBotClient(proxy.URL+"/ws-rmte", "pollcli2", "pass1234", "cli-bot", false)
+	if err != nil {
+		t.Fatalf("newBotClient: %v", err)
+	}
+	defer bot.Close()
+
+	// Wait for handshake unfocus flush to settle before injecting 413 on ExecCommand.
+	if _, _, err := bot.ExecCommand("echo warmup", 10, false, ""); err != nil {
+		t.Fatalf("warmup exec: %v", err)
+	}
+
+	// Rejected 413 must NOT consume sequence number and leave future sends broken with 409.
+	force413.Store(true)
+	if _, _, err := bot.ExecCommand("echo blocked-once", 5, false, ""); err == nil || !strings.Contains(err.Error(), "413") {
+		t.Fatalf("expected 413 error on oversized send, got %v", err)
+	}
+	out, code, err := bot.ExecCommand("echo still-works", 10, false, "")
+	if err != nil || code != 0 || !strings.Contains(out, "still-works") {
+		t.Fatalf("expected subsequent exec to succeed without 409 seq gap: code=%d err=%v out=%q", code, err, out)
+	}
+
+	// Fatal 403 on /poll must cancel baseCtx so subsequent writes fail cleanly.
+	force403Poll.Store(true)
+	select {
+	case <-bot.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected BotClient to close after fatal 403 /poll")
+	}
+	if err := bot.conn.WriteJSON(map[string]interface{}{"type": "control", "action": "ai_get_info"}); err == nil {
+		t.Fatal("expected WriteJSON to fail after fatal /poll cancelled baseCtx")
 	}
 }

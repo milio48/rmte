@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/gorilla/websocket"
 	"io"
 	"net/http"
 	"net/url"
@@ -166,8 +167,14 @@ func terminateSession(sessionID string) bool {
 		_ = sess.Host.Close()
 		sess.Host = nil
 	}
+	closeMsg, _ := json.Marshal(map[string]interface{}{
+		"type":    "control",
+		"action":  "session_closed",
+		"message": "Session terminated by administrator",
+	})
 	for _, viewerConns := range sess.Viewers {
 		for _, vConn := range viewerConns {
+			_ = vConn.WriteMessage(websocket.TextMessage, closeMsg)
 			_ = vConn.Close()
 		}
 	}

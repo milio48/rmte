@@ -301,8 +301,7 @@ func (pc *pollClient) WriteJSON(v interface{}) error {
 }
 
 func (pc *pollClient) sendLocked(xType string, payload []byte) error {
-	pc.nextSeq++
-	seq := pc.nextSeq
+	seq := pc.nextSeq + 1
 	seqStr := strconv.FormatUint(seq, 10)
 	sendURL := pc.baseURL + "/send"
 
@@ -318,9 +317,11 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 			reqCancel()
 			return err
 		}
+		req.Header.Set("X-RMTE-Poll-Token", pc.pollToken)
 		req.Header.Set("Authorization", "Bearer "+pc.pollToken)
 		req.Header.Set("X-RMTE-Conn", pc.connID)
 		req.Header.Set("X-RMTE-Seq", seqStr)
+		req.Header.Set("X-RMTE-Frame-Type", xType)
 		req.Header.Set("X-RMTE-Type", xType)
 		if xType == "binary" {
 			req.Header.Set("Content-Type", "application/octet-stream")
@@ -335,6 +336,7 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 			reqCancel()
 
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				pc.nextSeq = seq
 				return nil
 			}
 			// Non-retryable client/connection state errors
@@ -344,6 +346,12 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 				resp.StatusCode == http.StatusUnauthorized ||
 				resp.StatusCode == http.StatusBadRequest ||
 				resp.StatusCode == http.StatusRequestEntityTooLarge {
+				if resp.StatusCode == http.StatusConflict {
+					pc.nextSeq = seq
+				}
+				if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+					pc.cancel()
+				}
 				if msg := parsePollErrorMsg(respBody); msg != "" {
 					return fmt.Errorf("HTTPS send failed (HTTP %d): %s", resp.StatusCode, msg)
 				}
@@ -367,6 +375,7 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 			}
 		}
 	}
+	pc.cancel()
 	return lastErr
 }
 
@@ -383,13 +392,15 @@ func parsePollErrorMsg(body []byte) string {
 
 func (pc *pollClient) pollLoop() {
 	defer close(pc.msgCh)
+	defer pc.cancel()
 
-	curWait := pollClientDefaultWait
-	if pc.waitMax < curWait {
-		curWait = pc.waitMax
+	maxCap := pollClientDefaultWait
+	if pc.waitMax < maxCap {
+		maxCap = pc.waitMax
 	}
+	curWait := maxCap
 	if curWait < pollClientMinWait {
-		curWait = pc.waitMax
+		curWait = maxCap
 	}
 
 	cleanEmptyCount := 0
@@ -406,6 +417,7 @@ func (pc *pollClient) pollLoop() {
 			pc.setReadErr(err)
 			return
 		}
+		req.Header.Set("X-RMTE-Poll-Token", pc.pollToken)
 		req.Header.Set("Authorization", "Bearer "+pc.pollToken)
 		req.Header.Set("X-RMTE-Conn", pc.connID)
 
@@ -487,13 +499,17 @@ func (pc *pollClient) pollLoop() {
 
 		case http.StatusNoContent:
 			outageStart = time.Time{}
-			if curWait > pollClientMinWait && elapsed < time.Duration(curWait)*time.Second/2 {
+			cutThreshold := time.Duration(curWait)*time.Second - 2*time.Second
+			if cutThreshold < 0 {
+				cutThreshold = 0
+			}
+			if curWait > pollClientMinWait && elapsed < cutThreshold {
 				cleanEmptyCount = 0
 				curWait = max(pollClientMinWait, curWait/2)
 			} else {
 				cleanEmptyCount++
-				if cleanEmptyCount >= 3 && curWait < pc.waitMax {
-					curWait = min(pc.waitMax, curWait+5)
+				if cleanEmptyCount >= 3 && curWait < maxCap {
+					curWait = min(maxCap, curWait+5)
 					cleanEmptyCount = 0
 				}
 			}
@@ -616,6 +632,7 @@ func (pc *pollClient) Close() error {
 			defer closeCancel()
 			req, err := http.NewRequestWithContext(closeCtx, http.MethodPost, pc.baseURL+"/close", nil)
 			if err == nil {
+				req.Header.Set("X-RMTE-Poll-Token", pc.pollToken)
 				req.Header.Set("Authorization", "Bearer "+pc.pollToken)
 				req.Header.Set("X-RMTE-Conn", pc.connID)
 				resp, doErr := pc.httpClient.Do(req)

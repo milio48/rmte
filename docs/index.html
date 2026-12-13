@@ -2039,7 +2039,7 @@
               </div>
               <code>./rmte exec --id="mysession" --pass="secret123" -- "uptime"</code>
             </div>
-            <p>Executes commands remotely over E2EE relay from bash scripts or CI/CD pipelines. Waits for remote execution to complete, prints full output, and exits with the exact remote status code. Supports <code>--bg</code> and <code>--tab-name</code>.</p>
+            <p>Executes commands remotely over E2EE relay from bash scripts or CI/CD pipelines. Waits for remote execution to complete, prints full output, and exits with the exact remote status code. Supports <code>--bg</code>, <code>--tab-name</code>, and automatic HTTPS long-polling fallback.</p>
           </div>
 
           <!-- Item 13: Model Context Protocol (MCP) -->
@@ -2056,7 +2056,7 @@
               </div>
               <code>rmte mcp --id="mysession" --pass="secret123"</code>
             </div>
-            <p>Stdio JSON-RPC MCP server connecting Claude Desktop, Cursor, or Antigravity to remote workspaces. Exposes 11 tools: <code>rmte_exec</code>, <code>rmte_read_file</code>, <code>rmte_write_file</code>, <code>rmte_upload_file</code>, <code>rmte_download_file</code>, <code>rmte_list_files</code>, <code>rmte_get_info</code>, <code>rmte_mkdir</code>, <code>rmte_delete_file</code>, <code>rmte_rename_file</code>, and <code>rmte_reset_ai_tab</code>.</p>
+            <p>Stdio JSON-RPC MCP server connecting Claude Desktop, Cursor, or Antigravity to remote workspaces with automatic HTTPS long-polling fallback when proxies block WebSockets. Exposes 11 tools: <code>rmte_exec</code>, <code>rmte_read_file</code>, <code>rmte_write_file</code>, <code>rmte_upload_file</code>, <code>rmte_download_file</code>, <code>rmte_list_files</code>, <code>rmte_get_info</code>, <code>rmte_mkdir</code>, <code>rmte_delete_file</code>, <code>rmte_rename_file</code>, and <code>rmte_reset_ai_tab</code>.</p>
           </div>
         </div>
       </div>
@@ -2379,7 +2379,7 @@
                 <tr>
                   <td><code>--server-relay</code>, <code>--server</code></td>
                   <td><code>wss://my.rmte.biz.id/ws-rmte</code></td>
-                  <td>Relay WebSocket URL.</td>
+                  <td>Relay URL (<code>wss://</code>, <code>ws://</code>, <code>https://</code>, or <code>http://</code>); automatically falls back to HTTPS polling on WS upgrade failure.</td>
                 </tr>
                 <tr>
                   <td><code>--id</code></td>
@@ -2449,7 +2449,7 @@
                 <tr>
                   <td><code>--server-relay</code>, <code>--server</code></td>
                   <td><code>wss://my.rmte.biz.id/ws-rmte</code></td>
-                  <td>Relay WebSocket URL.</td>
+                  <td>Relay URL (<code>wss://</code>, <code>ws://</code>, <code>https://</code>, or <code>http://</code>); automatically falls back to HTTPS polling on WS upgrade failure.</td>
                 </tr>
                 <tr>
                   <td><code>--id</code></td>
@@ -3627,9 +3627,9 @@
           } else if (act === 'join') {
             html = '👥 <strong>Interactive TUI Client:</strong> Connects to a host session on <code>my.rmte.biz.id</code> using the built-in RMTE client multiplexer. Automatically connects to the public relay by default without needing <code>--server-relay</code>.';
           } else if (act === 'exec') {
-            html = '⚡ <strong>Headless Remote CLI Exec:</strong> Executes remote shell commands synchronously over E2EE relay and exits with the exact status code. Use in bash scripts, CI/CD pipelines, or with <code>--bg</code> for persistent services.';
+            html = '⚡ <strong>Headless Remote CLI Exec:</strong> Executes remote shell commands synchronously over E2EE relay (auto-falling back to HTTPS polling if WebSocket upgrades are blocked) and exits with the exact status code. Use in bash scripts, CI/CD pipelines, or with <code>--bg</code> for persistent services.';
           } else if (act === 'mcp') {
-            html = '🤖 <strong>Model Context Protocol Gateway:</strong> Runs an MCP stdio server. Configure this in Claude Desktop (<code>claude_desktop_config.json</code>) or Cursor to grant your AI coding assistant full access to remote files and terminals! <a href="mcp.html" style="color:var(--accent); text-decoration:underline;">View MCP Guide →</a>';
+            html = '🤖 <strong>Model Context Protocol Gateway:</strong> Runs an MCP stdio server with automatic HTTPS long-polling fallback. Configure this in Claude Desktop (<code>claude_desktop_config.json</code>) or Cursor to grant your AI coding assistant full access to remote files and terminals! <a href="mcp.html" style="color:var(--accent); text-decoration:underline;">View MCP Guide →</a>';
           } else if (act === 'stop') {
             html = '🛑 <strong>Terminate Background Daemon:</strong> Cleanly stops a running detached background process (<code>-q</code>) and purges session lockfiles.';
           }
@@ -3646,9 +3646,9 @@
           } else if (act === 'join-self') {
             html = '👥 <strong>Private TUI Join:</strong> Connects from a terminal client to a session hosted on your private relay server.';
           } else if (act === 'exec-self') {
-            html = '⚡ <strong>Private Headless Exec:</strong> Runs remote commands against a host connected to your private self-hosted relay server.';
+            html = '⚡ <strong>Private Headless Exec:</strong> Runs remote commands against a host connected to your private self-hosted relay server (with automatic HTTPS polling fallback on blocked WebSockets).';
           } else if (act === 'mcp-self') {
-            html = '🤖 <strong>Private AI Agent MCP:</strong> Connects Claude Desktop or Cursor to a private host on your self-hosted relay server. <a href="mcp.html" style="color:var(--accent); text-decoration:underline;">View MCP Guide →</a>';
+            html = '🤖 <strong>Private AI Agent MCP:</strong> Connects Claude Desktop or Cursor to a private host on your self-hosted relay server with automatic HTTPS polling fallback. <a href="mcp.html" style="color:var(--accent); text-decoration:underline;">View MCP Guide →</a>';
           } else if (act === 'stop') {
             html = '🛑 <strong>Terminate Background Daemon:</strong> Cleanly stops a running detached background process (<code>-q</code>) on your server.';
           }

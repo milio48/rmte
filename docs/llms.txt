@@ -1,6 +1,6 @@
 # RMTE (v0.8.1)
 
-> Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets.
+> Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets (hosts/viewers use WebSockets; `rmte exec` and `rmte mcp` automatically fall back to E2EE HTTPS long-polling when proxies block WebSockets).
 
 RMTE connects a host machine to browsers, CLI TUI clients, headless automation (`rmte exec`), and local AI agents (`rmte mcp`) through a central WebSocket relay without opening inbound ports on the host. Terminal I/O, files, and control messages are encrypted with keys derived locally via PBKDF2-HMAC-SHA256 + HKDF; the relay only routes ciphertext and never sees session passwords.
 
