@@ -133,6 +133,9 @@ func startMockPollHost(t *testing.T, wsURL, sessionID, password, workDir string)
 	if err := installSessionKeys(keys); err != nil {
 		t.Fatalf("installSessionKeys: %v", err)
 	}
+	if canonical, err := filepath.EvalSymlinks(workDir); err == nil {
+		workDir = canonical
+	}
 	hostWorkDir = filepath.ToSlash(workDir)
 	hostSandbox = true
 	setMaxBufferSize(16 * 1024 * 1024)
