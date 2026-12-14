@@ -1429,7 +1429,7 @@ async function onJson(msg) {
     if(msg.type==='error'){
         const errMsg=String(msg.message||'Authentication rejected');
         const lower=errMsg.toLowerCase();
-        if(!hasCompletedAuth || lower.includes('invalid password') || lower.includes('session not found') || lower.includes('disabled') || lower.includes('expired') || lower.includes('terminated') || lower.includes('banned')){
+        if(!hasCompletedAuth || lower.includes('invalid session') || lower.includes('invalid password') || lower.includes('session not found') || lower.includes('too many failed attempts') || lower.includes('disabled') || lower.includes('expired') || lower.includes('terminated') || lower.includes('banned')){
             terminalDisconnectError=errMsg;
             clearReconnectTimersOnly();
         }

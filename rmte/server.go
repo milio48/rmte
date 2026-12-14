@@ -309,19 +309,31 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		normSessionID := normalizeSessionAuthID(sessionID)
+		if ok, wait := sessionAuthAllowed(clientIP, normSessionID, time.Now()); !ok {
+			conn.WriteJSON(map[string]string{"type": "error", "message": errMsgTooManyAuthAttempts})
+			fmt.Printf("Viewer %s throttled from %s for session %q (retry in %v)\n", viewerID, clientIP, normSessionID, wait.Round(time.Second))
+			return
+		}
+
 		sessionMu.RLock()
 		s, ok := sessions[sessionID]
 		sessionMu.RUnlock()
 
 		if !ok {
-			conn.WriteJSON(map[string]string{"type": "error", "message": "session not found"})
+			if validateSessionID(normSessionID) == nil {
+				sessionAuthFailed(clientIP, normSessionID, time.Now())
+			}
+			conn.WriteJSON(map[string]string{"type": "error", "message": errMsgInvalidSessionOrPass})
+			fmt.Printf("Viewer %s rejected from %s: session %q not found\n", viewerID, clientIP, sessionID)
 			return
 		}
 
 		// S4: Validate auth token
 		if s.AuthToken != "" && subtle.ConstantTimeCompare([]byte(auth.AuthToken), []byte(s.AuthToken)) != 1 {
-			conn.WriteJSON(map[string]string{"type": "error", "message": "invalid password"})
-			fmt.Printf("Viewer %s rejected: invalid auth token for session %s\n", viewerID, sessionID)
+			sessionAuthFailed(clientIP, normSessionID, time.Now())
+			conn.WriteJSON(map[string]string{"type": "error", "message": errMsgInvalidSessionOrPass})
+			fmt.Printf("Viewer %s rejected from %s: invalid auth token for session %s\n", viewerID, clientIP, sessionID)
 			return
 		}
 
@@ -351,6 +363,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		s.Viewers[viewerID][connID] = conn
 		hostConnectedNow := s.Host != nil
 		s.Mutex.Unlock()
+		sessionAuthSucceeded(clientIP, normSessionID)
 
 		conn.WriteJSON(map[string]interface{}{
 			"type":           "auth_success",
@@ -512,9 +525,12 @@ func registerOrResumeHost(
 	req hostAuthRequest,
 	onAccept func(s *Session, sessionID string),
 ) (*Session, string, map[string]interface{}, int, string) {
+	isEmbeddedLocalHost := !req.IsPoll && serverCfg != nil && serverCfg.InternalToken != "" &&
+		subtle.ConstantTimeCompare([]byte(req.InternalToken), []byte(serverCfg.InternalToken)) == 1
+
 	// Standalone mode: only the embedded local WebSocket host (holding InternalToken) may register.
 	// Polling never accepts internal_token.
-	if serverCfg != nil && serverCfg.Mode == modeStandalone && (req.IsPoll || req.InternalToken != serverCfg.InternalToken) {
+	if serverCfg != nil && serverCfg.Mode == modeStandalone && !isEmbeddedLocalHost {
 		fmt.Printf("External host rejected (standalone mode) from %s\n", remoteAddr)
 		return nil, "", nil, http.StatusForbidden, "relay disabled: server is running in standalone mode"
 	}
@@ -533,6 +549,13 @@ func registerOrResumeHost(
 			sessionMu.Unlock()
 			fmt.Printf("Host rejected from %s: invalid session_id %q: %v\n", remoteAddr, req.SessionID, err)
 			return nil, "", nil, http.StatusBadRequest, "invalid session_id: " + err.Error()
+		}
+		if !isEmbeddedLocalHost {
+			if ok, wait := sessionAuthAllowed(clientIP, reqID, time.Now()); !ok {
+				sessionMu.Unlock()
+				fmt.Printf("Host throttled from %s for session %q (retry in %v)\n", clientIP, reqID, wait.Round(time.Second))
+				return nil, "", nil, http.StatusTooManyRequests, errMsgTooManyAuthAttempts
+			}
 		}
 		if existingSess, exists := sessions[reqID]; exists {
 			// Every password holder is trusted, so the password-derived
@@ -588,6 +611,9 @@ func registerOrResumeHost(
 				sessionID = reqID
 			} else {
 				sessionMu.Unlock()
+				if !isEmbeddedLocalHost {
+					sessionAuthFailed(clientIP, reqID, time.Now())
+				}
 				fmt.Printf("Host rejected from %s: session ID %q is already in use\n", remoteAddr, reqID)
 				return nil, "", nil, http.StatusForbidden, fmt.Sprintf("session ID %q is already in use", reqID)
 			}
@@ -650,6 +676,9 @@ func registerOrResumeHost(
 	}
 	hostInstanceID := s.HostInstanceID
 	sessionMu.Unlock()
+	if !isEmbeddedLocalHost {
+		sessionAuthSucceeded(clientIP, sessionID)
+	}
 
 	clampedBuffer := 0
 	if maxBuf := relayMaxBufferMB(); req.Buffer > maxBuf {

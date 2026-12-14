@@ -1003,6 +1003,18 @@ func dialAndAuthHost(opts HostOptions, sessionID, authToken, hostInstanceID, tra
 	}
 }
 
+func isTerminalHostReconnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "active host") ||
+		strings.Contains(lower, "already in use") ||
+		strings.Contains(lower, "too many failed attempts") ||
+		strings.Contains(lower, "standalone mode") ||
+		strings.Contains(lower, "banned")
+}
+
 func reconnectToRelay(opts HostOptions, sessionID, transportMode string, timeout time.Duration) (botTransport, hostAuthResp, string, error) {
 	fmt.Printf("\n⚠️  [Host] Connection to relay lost. Keeping terminal alive, reconnecting (timeout %v)...\n", timeout)
 	log.Printf("[Host] Connection to relay lost. Keeping terminal alive, reconnecting (timeout %v)...", timeout)
@@ -1018,7 +1030,7 @@ func reconnectToRelay(opts HostOptions, sessionID, transportMode string, timeout
 
 		conn, authResp, usedTransport, err := dialAndAuthHost(opts, sessionID, hostAuthToken, getHostInstanceID(), transportMode)
 		if err != nil {
-			if strings.Contains(err.Error(), "active host") {
+			if isTerminalHostReconnectError(err) {
 				return nil, hostAuthResp{}, "", fmt.Errorf("relay rejected reconnect: %w", err)
 			}
 			continue

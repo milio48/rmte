@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Session Auth Hardening
+- Added dedicated session auth failure throttling (`rmte/auth_ratelimit.go`, separate from admin login): per-`(clientIP, session_id)` exponential backoff (5 free failures, up to 15m, shared across viewer and host roles), per-IP 30/min scan cap, and global 60/min backstop returning HTTP `429` (polling) / JSON error `"too many failed attempts, try again later"` (WS).
+- Unified viewer authentication rejections (`"session not found"` and `"invalid password"`) into `"invalid session or password"` across both WebSocket and HTTPS polling to eliminate session existence enumeration (intentional behavioral change; Web UI reconnect logic updated accordingly).
+
 ### Host HTTPS Long-Polling Fallback
 - Extended automatic WebSocket → E2EE HTTPS long-polling fallback (`<ws-path>-poll/{auth,send,poll,close}`) to outbound hosts (`rmte share`) so hosts inside proxy/WAF/sandbox environments that block WebSocket upgrades can share sessions to browser viewers, `rmte join`, `rmte exec`, and `rmte mcp` while keeping `protocolVersion: "0.8"` and zero-knowledge E2EE intact.
 - Generalized `Session.Host` to `relayConn` (`server.go`) and host transport callsites to `botTransport` (`ctl.go`, `host.go`, `host_ai.go`, `tab_unix.go`, `tab_windows.go`, `preview_host.go`, `banner.go`) with unified `registerOrResumeHost`, `detachHostToGrace`, and atomic `routeHostFrameIfActive` helpers.

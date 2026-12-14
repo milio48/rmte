@@ -656,8 +656,16 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientIP := getClientIP(r)
 	sessionID := auth.SessionID
+	normSessionID := normalizeSessionAuthID(sessionID)
 	viewerID := auth.ViewerID
+
+	if ok, wait := sessionAuthAllowed(clientIP, normSessionID, time.Now()); !ok {
+		writePollJSONError(w, http.StatusTooManyRequests, errMsgTooManyAuthAttempts)
+		fmt.Printf("Viewer %s throttled (HTTPS poll) from %s for session %q (retry in %v)\n", viewerID, clientIP, normSessionID, wait.Round(time.Second))
+		return
+	}
 
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
@@ -686,14 +694,19 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		sessionMu.RUnlock()
 		deletePollConnFromRegistry(connID, [32]byte{}, "")
-		writePollJSONError(w, http.StatusForbidden, "session not found")
+		if validateSessionID(normSessionID) == nil {
+			sessionAuthFailed(clientIP, normSessionID, time.Now())
+		}
+		writePollJSONError(w, http.StatusForbidden, errMsgInvalidSessionOrPass)
+		fmt.Printf("Viewer %s rejected (HTTPS poll) from %s: session %q not found\n", viewerID, clientIP, sessionID)
 		return
 	}
 	if s.AuthToken != "" && subtle.ConstantTimeCompare([]byte(auth.AuthToken), []byte(s.AuthToken)) != 1 {
 		sessionMu.RUnlock()
 		deletePollConnFromRegistry(connID, [32]byte{}, "")
-		writePollJSONError(w, http.StatusForbidden, "invalid password")
-		fmt.Printf("Viewer %s rejected (HTTPS poll): invalid auth token for session %s\n", viewerID, sessionID)
+		sessionAuthFailed(clientIP, normSessionID, time.Now())
+		writePollJSONError(w, http.StatusForbidden, errMsgInvalidSessionOrPass)
+		fmt.Printf("Viewer %s rejected (HTTPS poll) from %s: invalid auth token for session %s\n", viewerID, clientIP, sessionID)
 		return
 	}
 
@@ -719,6 +732,7 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 	hostConnectedNow := s.Host != nil
 	s.Mutex.Unlock()
 	sessionMu.RUnlock()
+	sessionAuthSucceeded(clientIP, normSessionID)
 
 	fmt.Printf("Viewer %s connected via HTTPS poll to session %s (Conn: %s, Protocol: %s)\n", viewerID, sessionID, connID, auth.ProtocolVersion)
 

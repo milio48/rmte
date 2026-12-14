@@ -351,6 +351,11 @@ func runViewer(serverURL, sessionID, password, displayName string) {
 						newConn = nc
 						break
 					}
+					if isTerminalViewerReconnectError(rerr) {
+						fmt.Printf("\r\x1b[K\n[Reconnect stopped: %v]\n", rerr)
+						restoreActiveTerminalRawMode()
+						os.Exit(1)
+					}
 				}
 
 				vc.Swap(newConn)
@@ -774,4 +779,19 @@ func enterRawTerminal(vc *ViewerConn, tabID byte) {
 			_ = vc.WriteMessage(websocket.BinaryMessage, payload)
 		}
 	}
+}
+
+func isTerminalViewerReconnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "invalid session") ||
+		strings.Contains(lower, "invalid password") ||
+		strings.Contains(lower, "session not found") ||
+		strings.Contains(lower, "too many failed attempts") ||
+		strings.Contains(lower, "disabled") ||
+		strings.Contains(lower, "expired") ||
+		strings.Contains(lower, "terminated") ||
+		strings.Contains(lower, "banned")
 }

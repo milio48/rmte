@@ -1187,7 +1187,7 @@ echo "Remote test status: $?"</code></pre>
       <div class="faq-item">
         <div class="faq-q"><span>🔀</span> What if a corporate proxy or firewall blocks WebSocket upgrades?</div>
         <div class="faq-a">
-          <code>rmte share</code>, <code>rmte mcp</code>, and <code>rmte exec</code> automatically fall back to standard E2EE HTTPS long-polling (<code>&lt;ws-path&gt;-poll/</code>) if the initial WebSocket handshake fails, with all control messages, terminal frames (host), and Tab 255 file transfers still sealed end-to-end (Web Preview is disabled while a host uses polling). Set <code>RMTE_TRANSPORT=auto|ws|https</code> in the process environment to control transport selection. Auth rejections (such as an invalid password or duplicate session) fail fast without falling back.
+          <code>rmte share</code>, <code>rmte mcp</code>, and <code>rmte exec</code> automatically fall back to standard E2EE HTTPS long-polling (<code>&lt;ws-path&gt;-poll/</code>) if the initial WebSocket handshake fails, with all control messages, terminal frames (host), and Tab 255 file transfers still sealed end-to-end (Web Preview is disabled while a host uses polling). Set <code>RMTE_TRANSPORT=auto|ws|https</code> in the process environment to control transport selection. Auth rejections (such as an invalid session/password, rate-limit lockout, or duplicate session) fail fast without falling back.
         </div>
       </div>
 

@@ -55,6 +55,7 @@ func resetPollTestGlobals(t *testing.T) {
 		pollRegistry = make(map[string]*pollConn)
 		pollClosedReasons = make(map[string]pollClosedEntry)
 		pollRegMu.Unlock()
+		resetSessionAuthLimiter()
 
 		serverCfg = origCfg
 		hostWorkDir = origHostWorkDir
@@ -882,8 +883,8 @@ func TestPollAutoFallbackAndWrongPasswordNoFallback(t *testing.T) {
 	defer trackingProxy.Close()
 
 	_, err = newBotClient(trackingProxy.URL+"/ws-rmte", "pollauto", "wrong-pass", "badpw-bot", false)
-	if err == nil || !strings.Contains(err.Error(), "invalid password") {
-		t.Fatalf("expected invalid password error, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), errMsgInvalidSessionOrPass) {
+		t.Fatalf("expected %q error, got: %v", errMsgInvalidSessionOrPass, err)
 	}
 	if hits := pollHits.Load(); hits != 0 {
 		t.Fatalf("expected 0 poll requests when WS auth rejected password, got %d", hits)
@@ -1277,10 +1278,10 @@ func TestPollAutoVsExplicitWSHandshakeTimeout(t *testing.T) {
 		t.Fatalf("expected errWSHandshake with short timeout, got: %v", err)
 	}
 
-	// Now with host online, explicit dialAndAuthViewer (no 5s clamp) passes upgrade and reaches relay auth (session not found -> not errWSHandshake).
+	// Now with host online, explicit dialAndAuthViewer (no 5s clamp) passes upgrade and reaches relay auth (unified rejection -> not errWSHandshake).
 	ctlLong := newCtlChannel(nil, "slowws", false)
 	_, err = dialAndAuthViewer(wsURL, "slowws", "pass", "v-t2", "joiner", ctlLong)
-	if err == nil || errors.Is(err, errWSHandshake) || !strings.Contains(err.Error(), "session not found") {
+	if err == nil || errors.Is(err, errWSHandshake) || !strings.Contains(err.Error(), errMsgInvalidSessionOrPass) {
 		t.Fatalf("expected dialAndAuthViewer to complete slow upgrade and reach relay auth, got: %v", err)
 	}
 }
