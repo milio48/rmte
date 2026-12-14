@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.9.0
+
+Non-breaking host transport fallback and session authentication hardening release. Protocol version remains `0.8`; existing hosts, relays, Web UI sessions, and CLI clients stay compatible.
 
 ### Session Auth Hardening
 - Added dedicated session auth failure throttling (`rmte/auth_ratelimit.go`, separate from admin login): per-`(clientIP, session_id)` exponential backoff (5 free failures, up to 15m, shared across viewer and host roles), per-IP 30/min scan cap, and global 60/min backstop returning HTTP `429` (polling) / JSON error `"too many failed attempts, try again later"` (WS).

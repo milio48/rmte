@@ -1,4 +1,4 @@
-# RMTE Full Reference (v0.8.2)
+# RMTE Full Reference (v0.9.0)
 
 RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, headless execution tool, and Model Context Protocol (MCP) gateway using AES-GCM 256-bit End-to-End Encryption (E2EE) (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to `<ws-path>-poll/` E2EE HTTPS long-polling on blocked WebSockets; browser Web UI and `rmte join` use WebSockets).
 

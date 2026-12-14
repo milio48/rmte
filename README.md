@@ -1,4 +1,4 @@
-# RMTE — Remote Terminal Relay & Cloud IDE (v0.8.2)
+# RMTE — Remote Terminal Relay & Cloud IDE (v0.9.0)
 
 > "I love sshx, but my endless curiosity to build it from scratch got the best of me 🥲"
 
@@ -184,7 +184,7 @@ RMTE is designed with zero frontend dependencies. All web assets in `rmte/ui/` (
 3. **Build Binary with Custom Version (`-ldflags`):**
    ```bash
    cd rmte/rmte
-   go build -ldflags "-s -w -X main.appVersion=0.8.2" -o rmte
+   go build -ldflags "-s -w -X main.appVersion=0.9.0" -o rmte
    ```
 
 </details>
@@ -234,7 +234,7 @@ Or with custom credentials:
 ```
 Output:
 ```
-RMTE v0.8.2 — Mode: standalone
+RMTE v0.9.0 — Mode: standalone
 ────────────────────────────────────────────────
 Bind:             127.0.0.1:8048
 Rmte Port:        8048
