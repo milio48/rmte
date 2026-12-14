@@ -1,15 +1,18 @@
 # Changelog
 
-## Unreleased
+## v0.8.2
+
+Non-breaking transport fallback and reliability release. Protocol version remains `0.8`; existing hosts, relays, Web UI sessions, and CLI clients stay compatible.
 
 ### Transport & CLI
 - Added E2EE HTTPS long-polling fallback transport (`<ws-path>-poll/{auth,send,poll,close}`) for `rmte exec` and `rmte mcp` when proxies or firewalls block WebSocket upgrades.
-- `RMTE_TRANSPORT=ws|https` forces a single transport; unset defaults to automatic WebSocket with HTTPS polling fallback on dial/handshake failure (auth errors fail fast with no fallback).
+- `RMTE_TRANSPORT=auto|ws|https` controls transport selection (`auto` or unset tries WebSocket first with a 5s handshake timeout and falls back to HTTPS polling on dial/handshake failure; `ws` and `join` keep the default long dial timeout; auth rejections fail fast without fallback).
 - Clear distinction on `POST .../auth` failures: JSON `{"type":"error"}` preserves exact relay rejection (`invalid password`, `session not found`, etc.), non-JSON `404` reports missing polling support, and non-JSON `403` reports an intermediary proxy/WAF block.
-- Relay polling connections share `MaxViewers`, `--no-cli`, IP-ban, and `terminateSession` lifecycle guards, filter non-Tab-255 terminal frames, and sweep stale mailboxes after 90s.
+- Relay polling connections reject all `/auth` attempts under `--no-cli`, enforce `MaxViewers`, IP-ban, serialized `/send` ordering/deduplication (`X-RMTE-Seq`), `terminateSession` `session_closed` drain, and 90s idle sweeping while keeping `pollConn.mu` strictly leaf-locked.
 
 ### Docs
 - Fixed `docs/index.html` command builder `--web-preview` checkbox defaults: public `share` and self-hosted `share` default to enabled (`--web-preview=false` when unchecked), while `standalone` and `hybrid` serve modes default to disabled (`--web-preview` when checked).
+- Updated `README.md`, `SECURITY.md`, `AGENTS.md`, `docs/mcp.html`, `docs/llms.txt`, and `docs/llms-full.txt` for HTTPS long-polling fallback and `RMTE_TRANSPORT`.
 
 ## v0.8.1
 
