@@ -135,10 +135,10 @@ func TestServerRejectsDuplicateSessionID(t *testing.T) {
 
 func TestServerAllowsHostReconnectWithSameAuthToken(t *testing.T) {
 	origCfg := serverCfg
-	origGrace := hostReconnectGracePeriod
+	origGrace := getHostReconnectGracePeriod()
 	t.Cleanup(func() {
 		serverCfg = origCfg
-		hostReconnectGracePeriod = origGrace
+		setHostReconnectGracePeriod(origGrace)
 		sessionMu.Lock()
 		sessions = make(map[string]*Session)
 		sessionMu.Unlock()
@@ -150,7 +150,7 @@ func TestServerAllowsHostReconnectWithSameAuthToken(t *testing.T) {
 		WebPath: "/",
 		WSPath:  "/ws-rmte",
 	}
-	hostReconnectGracePeriod = 2 * time.Second
+	setHostReconnectGracePeriod(2 * time.Second)
 
 	sessionMu.Lock()
 	sessions = make(map[string]*Session)
@@ -307,10 +307,10 @@ func TestServerAllowsHostReconnectWithSameAuthToken(t *testing.T) {
 
 func TestHostGracePeriodExpiration(t *testing.T) {
 	origCfg := serverCfg
-	origGrace := hostReconnectGracePeriod
+	origGrace := getHostReconnectGracePeriod()
 	t.Cleanup(func() {
 		serverCfg = origCfg
-		hostReconnectGracePeriod = origGrace
+		setHostReconnectGracePeriod(origGrace)
 		sessionMu.Lock()
 		sessions = make(map[string]*Session)
 		sessionMu.Unlock()
@@ -323,7 +323,7 @@ func TestHostGracePeriodExpiration(t *testing.T) {
 		WSPath:  "/ws-rmte",
 	}
 	// Short grace period for fast testing
-	hostReconnectGracePeriod = 150 * time.Millisecond
+	setHostReconnectGracePeriod(150 * time.Millisecond)
 
 	sessionMu.Lock()
 	sessions = make(map[string]*Session)
@@ -1690,10 +1690,10 @@ func TestServerRejectsDuplicateActiveHostWithDifferentInstanceID(t *testing.T) {
 
 func TestServerAllowsReconnectSameInstanceIDAndGraceResume(t *testing.T) {
 	origCfg := serverCfg
-	origGrace := hostReconnectGracePeriod
+	origGrace := getHostReconnectGracePeriod()
 	t.Cleanup(func() {
 		serverCfg = origCfg
-		hostReconnectGracePeriod = origGrace
+		setHostReconnectGracePeriod(origGrace)
 		sessionMu.Lock()
 		sessions = make(map[string]*Session)
 		sessionMu.Unlock()
@@ -1705,7 +1705,7 @@ func TestServerAllowsReconnectSameInstanceIDAndGraceResume(t *testing.T) {
 		WebPath: "/",
 		WSPath:  "/ws-rmte",
 	}
-	hostReconnectGracePeriod = 2 * time.Second
+	setHostReconnectGracePeriod(2 * time.Second)
 	sessionMu.Lock()
 	sessions = make(map[string]*Session)
 	sessionMu.Unlock()
@@ -1917,9 +1917,9 @@ func TestPreAuthWSDeadlineClosesIdleClient(t *testing.T) {
 
 func TestHostResumeWithPreviewUpdatesSessionSecret(t *testing.T) {
 	origCfg := serverCfg
-	origGrace := hostReconnectGracePeriod
+	origGrace := getHostReconnectGracePeriod()
 	serverCfg = &ServeConfig{Mode: modeHybrid, WebPath: "/", WSPath: "/ws-rmte"}
-	hostReconnectGracePeriod = 5 * time.Second
+	setHostReconnectGracePeriod(5 * time.Second)
 	var handlers sync.WaitGroup
 	hostDone := make(chan struct{}, 16)
 	var conns []*websocket.Conn
@@ -1951,7 +1951,7 @@ func TestHostResumeWithPreviewUpdatesSessionSecret(t *testing.T) {
 		}
 		sessionMu.Unlock()
 		serverCfg = origCfg
-		hostReconnectGracePeriod = origGrace
+		setHostReconnectGracePeriod(origGrace)
 	})
 	waitHost := func() {
 		t.Helper()

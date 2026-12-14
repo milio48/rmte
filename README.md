@@ -184,7 +184,7 @@ RMTE is designed with zero frontend dependencies. All web assets in `rmte/ui/` (
 3. **Build Binary with Custom Version (`-ldflags`):**
    ```bash
    cd rmte/rmte
-   go build -ldflags "-s -w -X main.appVersion=0.7.6" -o rmte
+   go build -ldflags "-s -w -X main.appVersion=0.8.2" -o rmte
    ```
 
 </details>
@@ -534,7 +534,7 @@ Credentials and defaults can come from environment variables (CI/CD runners, sys
 | `RMTE_ID` | `share`, `serve`, `join`, `exec`, `mcp` | Session ID (same as `--id`). |
 | `RMTE_ADMIN_PASS` | `serve` | Relay Admin Dashboard password (same as `--admin-pass`). |
 | `RMTE_DNS_FALLBACK` | All commands | Set to `off` to never redirect DNS to public resolvers. By default only Go's built-in `127.0.0.1:53` / `[::1]:53` fallback is redirected, and only when no resolver is configured. |
-| `RMTE_TRANSPORT` | `exec`, `mcp` | Force `ws` (WebSocket only) or `https` (HTTPS long-polling only). Unset defaults to automatic WebSocket with HTTPS polling fallback on handshake failure. |
+| `RMTE_TRANSPORT` | `exec`, `mcp` | Force `ws` (WebSocket only), `https` (HTTPS long-polling only), or `auto` (default when unset: tries WebSocket with a 5s handshake timeout, then falls back to HTTPS polling on handshake failure). |
 
 > 📖 **Security Model & Reporting:** For details on our end-to-end encryption model, filesystem sandbox boundaries (`--sandbox` files $\neq$ shell container), and responsible vulnerability disclosure, please read our [SECURITY.md](SECURITY.md).
 

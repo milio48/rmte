@@ -133,10 +133,12 @@ func relayFrameReadLimit() int64 {
 	return int64(2*relayMaxBufferMB()+1) * 1024 * 1024
 }
 
+const defaultHostReconnectGracePeriod = 120 * time.Second
+
 var (
-	hostReconnectGracePeriod = 120 * time.Second
-	sessions                 = make(map[string]*Session)
-	sessionMu                sync.RWMutex
+	hostReconnectGraceNS atomic.Int64
+	sessions             = make(map[string]*Session)
+	sessionMu            sync.RWMutex
 
 	// serverCfg is the active relay configuration (set by runServer)
 	serverCfg *ServeConfig
@@ -145,6 +147,17 @@ var (
 	// returns identical UnixNano values on rapid consecutive connections (e.g. Windows).
 	nextConnSeq atomic.Uint64
 )
+
+func getHostReconnectGracePeriod() time.Duration {
+	if ns := hostReconnectGraceNS.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultHostReconnectGracePeriod
+}
+
+func setHostReconnectGracePeriod(d time.Duration) {
+	hostReconnectGraceNS.Store(int64(d))
+}
 
 // nextConnID returns a process-unique relay connection ID.
 func nextConnID() string {
@@ -441,7 +454,8 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 
 			// Host disconnected, mark host offline and initiate grace period
 			sess.Host = nil
-			fmt.Printf("Host disconnected for session %s. Grace period active (%v)...\n", sessionID, hostReconnectGracePeriod)
+			grace := getHostReconnectGracePeriod()
+			fmt.Printf("Host disconnected for session %s. Grace period active (%v)...\n", sessionID, grace)
 
 			// Notify viewers that host disconnected temporarily
 			hostDownMsg, _ := json.Marshal(map[string]interface{}{
@@ -460,7 +474,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 				sess.ReconnectTimer.Stop()
 			}
 
-			sess.ReconnectTimer = time.AfterFunc(hostReconnectGracePeriod, func() {
+			sess.ReconnectTimer = time.AfterFunc(grace, func() {
 				sessionMu.Lock()
 				curSess, exists := sessions[sessionID]
 				if !exists || curSess != sess {
@@ -491,7 +505,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 					delete(sessions, sessionID)
-					fmt.Printf("Host reconnect timeout (%v) expired. Session %s closed.\n", hostReconnectGracePeriod, sessionID)
+					fmt.Printf("Host reconnect timeout (%v) expired. Session %s closed.\n", grace, sessionID)
 				}
 				sess.Mutex.Unlock()
 				sessionMu.Unlock()

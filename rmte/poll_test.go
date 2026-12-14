@@ -122,6 +122,8 @@ func startPollTestMux(t *testing.T, maxViewers int, noCLI bool) (*httptest.Serve
 
 func startMockPollHost(t *testing.T, wsURL, sessionID, password, workDir string) (*SafeConn, chan struct{}, chan map[string]interface{}) {
 	t.Helper()
+	// Isolate $HOME so Unix ~/.bashrc (e.g. "cd /working_dir") cannot hijack PTY CWD.
+	t.Setenv("HOME", workDir)
 	// Reset global [AI] tab so every test spawns its PTY cleanly inside workDir
 	// rather than reusing a previous test's deleted t.TempDir() CWD on Linux.
 	handleAIExecReset("", nil)
@@ -930,12 +932,13 @@ func TestPollDroppedSendRetryDedupeConcurrentWriteAndResync(t *testing.T) {
 	defer bot.Close()
 
 	// Verify dropped /send response triggers client retry with same seq and executes once.
+	oncePath := filepath.Join(workDir, "once.txt")
 	dropNextSend.Store(true)
-	_, onceCode, err := bot.ExecCommand("echo retry-once >> once.txt", 10, false, "")
+	_, onceCode, err := bot.ExecCommand(fmt.Sprintf(`echo retry-once >> "%s"`, oncePath), 10, false, "")
 	if err != nil || onceCode != 0 {
 		t.Fatalf("retry-once exec failed: code=%d err=%v", onceCode, err)
 	}
-	onceData, err := os.ReadFile(filepath.Join(workDir, "once.txt"))
+	onceData, err := os.ReadFile(oncePath)
 	if err != nil {
 		t.Fatalf("read once.txt: %v", err)
 	}
