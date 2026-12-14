@@ -6,8 +6,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>RMTE — AI Agent Gateway & Model Context Protocol (MCP) Guide</title>
   <link rel="icon" type="image/svg+xml" href="rmte.svg">
+  <link rel="canonical" href="https://rmte.biz.id/mcp.html">
+  <link rel="describedby" type="text/plain" href="/llms.txt" title="LLM documentation index">
+  <link rel="alternate" type="text/markdown" href="/llms-full.txt" title="Full LLM documentation">
+  <meta name="theme-color" content="#0d1117">
   <meta name="description"
     content="Connect AI coding agents (Claude Desktop, Cursor, Antigravity) to remote machines and containers over AES-GCM 256-bit E2EE relay with zero open inbound ports.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="RMTE">
+  <meta property="og:title" content="RMTE — AI Agent Gateway & Model Context Protocol (MCP) Guide">
+  <meta property="og:description"
+    content="Connect AI coding agents (Claude Desktop, Cursor, Antigravity) to remote machines and containers over AES-GCM 256-bit E2EE relay with zero open inbound ports.">
+  <meta property="og:url" content="https://rmte.biz.id/mcp.html">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="RMTE — AI Agent Gateway & Model Context Protocol (MCP) Guide">
+  <meta name="twitter:description"
+    content="Connect AI coding agents to remote machines and containers over AES-GCM 256-bit E2EE relay with zero open inbound ports.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
@@ -367,7 +381,7 @@
       padding: 16px;
     }
 
-    .pillar-box h5 {
+    .pillar-box h3 {
       font-size: 0.92rem;
       font-weight: 700;
       margin-bottom: 6px;
@@ -691,25 +705,25 @@
       <!-- Security Pillars -->
       <div class="pillars-grid">
         <div class="pillar-box">
-          <h5><span>🛡️</span> Explicit Opt-In Security</h5>
+          <h3><span>🛡️</span> Explicit Opt-In Security</h3>
           <p>
             The host machine must explicitly pass <code>--allow-exec</code>. Without this flag, all remote execution attempts are strictly rejected.
           </p>
         </div>
         <div class="pillar-box">
-          <h5><span>👁️</span> Read-Only Spectator Mode</h5>
+          <h3><span>👁️</span> Read-Only Spectator Mode</h3>
           <p>
             Human viewers in the Web IDE can observe AI commands and outputs in real time, but keystroke injection into the AI PTY is locked to prevent prompt corruption.
           </p>
         </div>
         <div class="pillar-box">
-          <h5><span>🔒</span> AES-GCM 256-bit E2EE</h5>
+          <h3><span>🔒</span> AES-GCM 256-bit E2EE</h3>
           <p>
             Every tool invocation, file chunk, and terminal stream is encrypted locally using client-derived keys. The relay cannot snoop on your code or secrets.
           </p>
         </div>
         <div class="pillar-box">
-          <h5><span>⚡</span> Process Reaping &amp; Safety</h5>
+          <h3><span>⚡</span> Process Reaping &amp; Safety</h3>
           <p>
             Clean process termination via <code>cmd.Wait()</code> and recursive process-tree termination on Windows prevent zombie processes. Commands run non-interactively. Host-level <code>--buffer</code> (default 1 MB) bounds file operations, while 25MB per-message limits protect against oversized JSON-RPC envelope panics.
           </p>
@@ -1056,9 +1070,9 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="myserver"</code
 echo "Remote test status: $?"</code></pre>
       </div>
 
-      <h4 style="font-size:0.92rem; font-weight:600; color:var(--text); margin-top:20px; margin-bottom:6px;">
+      <h3 style="font-size:0.92rem; font-weight:600; color:var(--text); margin-top:20px; margin-bottom:6px;">
         Dedicated Background Services with <code>--bg</code> and <code>--tab-name</code>
-      </h4>
+      </h3>
       <p style="font-size:0.85rem; color:var(--text-muted); margin-bottom:10px;">
         To launch long-running web dev servers (Vite, Next.js, FastAPI) without blocking your local shell, specify <code>--bg</code>:
       </p>
@@ -1171,7 +1185,7 @@ echo "Remote test status: $?"</code></pre>
     <p>
       RMTE is an open-source project licensed under MIT. Custom domain: <a href="https://rmte.biz.id">rmte.biz.id</a>
       <br>
-      Explore the source code on <a href="https://github.com/milio48/rmte" target="_blank" rel="noopener">GitHub</a>.
+      <a href="index.html">Website &amp; Command Builder</a> · Explore the source code on <a href="https://github.com/milio48/rmte" target="_blank" rel="noopener">GitHub</a> · AI/Agent docs: <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a>.
     </p>
   </footer>
 

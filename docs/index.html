@@ -6,8 +6,35 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>RMTE — Remote Terminal Relay & Cloud IDE</title>
   <link rel="icon" type="image/svg+xml" href="rmte.svg">
+  <link rel="canonical" href="https://rmte.biz.id/">
+  <link rel="describedby" type="text/plain" href="/llms.txt" title="LLM documentation index">
+  <link rel="alternate" type="text/markdown" href="/llms-full.txt" title="Full LLM documentation">
+  <meta name="theme-color" content="#0d1117">
   <meta name="description"
     content="Secure, real-time remote terminal sharing and lightweight Cloud IDE with AES-GCM E2EE encryption, embedded browser preview, and single binary distribution.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="RMTE">
+  <meta property="og:title" content="RMTE — Remote Terminal Relay & Cloud IDE">
+  <meta property="og:description"
+    content="Secure, real-time remote terminal sharing and lightweight Cloud IDE with AES-GCM E2EE encryption, embedded browser preview, and single binary distribution.">
+  <meta property="og:url" content="https://rmte.biz.id/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="RMTE — Remote Terminal Relay & Cloud IDE">
+  <meta name="twitter:description"
+    content="Secure, real-time remote terminal sharing and lightweight Cloud IDE with AES-GCM E2EE encryption.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "RMTE",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, Windows, macOS, Android",
+    "url": "https://rmte.biz.id/",
+    "downloadUrl": "https://github.com/milio48/rmte/releases",
+    "description": "Remote terminal relay and cloud IDE with AES-GCM end-to-end encryption, WebSocket transport, and HTTPS long-polling fallback for headless exec/MCP clients.",
+    "license": "https://github.com/milio48/rmte/blob/main/LICENSE"
+  }
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
@@ -33,6 +60,18 @@
       box-sizing: border-box;
       margin: 0;
       padding: 0;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }
 
     body {
@@ -1258,7 +1297,7 @@
       margin-top: 2px;
     }
 
-    .pillar-content h5 {
+    .pillar-content h3 {
       font-size: 0.9rem;
       font-weight: 600;
       color: var(--text);
@@ -1387,7 +1426,8 @@
     </section>
 
     <!-- Command Builder Container -->
-    <div class="builder-container" id="builder">
+    <section class="builder-container" id="builder">
+      <h2 class="sr-only">Interactive Command Builder</h2>
       <!-- Section Switcher (Public vs Self-Hosted) -->
       <div class="builder-sections">
         <button class="section-switch-btn active" id="sec-public" onclick="switchSection('public')">
@@ -1518,15 +1558,20 @@
 
         <!-- Dynamic Contextual Hint based on README.md -->
         <div class="builder-hint" id="builder-hint"></div>
+        <noscript>
+          <p style="font-size: 0.82rem; color: var(--text-muted); margin-top: 10px;">
+            Interactive command options require JavaScript. Run the quick install command above or browse the static <a href="#cheatsheet" style="color: var(--accent);">Command Cheat Sheet</a> below.
+          </p>
+        </noscript>
       </div>
-    </div>
+    </section>
 
     <!-- Visual Showcase Gallery -->
     <section class="gallery-section" id="gallery" style="max-width: 1100px; margin: 36px auto 44px; width: 100%;">
       <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;">
         <div style="display: flex; align-items: center; gap: 8px;">
           <span style="font-size: 1.15rem;">📸</span>
-          <h3 style="font-size: 1.05rem; font-weight: 700; color: var(--text); margin: 0;">Interface &amp; Dashboard Showcase</h3>
+          <h2 style="font-size: 1.05rem; font-weight: 700; color: var(--text); margin: 0;">Interface &amp; Dashboard Showcase</h2>
         </div>
         <span style="font-size: 0.75rem; color: var(--text-muted);">Click thumbnail for full-resolution raw view ↗</span>
       </div>
@@ -1700,7 +1745,7 @@
           <div class="pillar-card">
             <span class="pillar-icon">🔒</span>
             <div class="pillar-content">
-              <h5>AES-GCM 256-bit End-to-End Encryption</h5>
+              <h3>AES-GCM 256-bit End-to-End Encryption</h3>
               <p>Terminal streams, file contents and every control message (file operations, commands, chat) are
                 encrypted and authenticated with keys derived locally via PBKDF2. The password never reaches the relay
                 server.</p>
@@ -1709,7 +1754,7 @@
           <div class="pillar-card">
             <span class="pillar-icon">⚡</span>
             <div class="pillar-content">
-              <h5>100% Outbound — Zero Port Forwarding</h5>
+              <h3>100% Outbound — Zero Port Forwarding</h3>
               <p>The host machine initiates a standard outbound WebSocket connection. Works instantly behind corporate
                 firewalls, NAT routers, and hotspot tethering.</p>
             </div>
@@ -1717,7 +1762,7 @@
           <div class="pillar-card">
             <span class="pillar-icon">👥</span>
             <div class="pillar-content">
-              <h5>Seamless Multi-Client Collaboration</h5>
+              <h3>Seamless Multi-Client Collaboration</h3>
               <p>Invite teammates via browser URL or <code>rmte join</code> CLI. Includes live <code>(You)</code> presence badges, synced tab rename/delete, chat history merge with unread badges, and terminal resize negotiation.</p>
             </div>
           </div>
@@ -2580,7 +2625,7 @@
                 <tr>
                   <td><code>RMTE_TRANSPORT</code></td>
                   <td><code>exec</code>, <code>mcp</code></td>
-                  <td>Force <code>ws</code> (WebSocket only) or <code>https</code> (HTTPS long-polling only). When unset, defaults to automatic WebSocket with HTTPS polling fallback on handshake failure.</td>
+                  <td>Force <code>ws</code> (WebSocket only), <code>https</code> (HTTPS long-polling only), or <code>auto</code> (default when unset: tries WebSocket with a 5s handshake timeout, then falls back to HTTPS polling on handshake failure).</td>
                 </tr>
               </tbody>
             </table>
