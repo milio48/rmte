@@ -1677,7 +1677,7 @@
 
           <!-- Connector: Host -> Relay -->
           <div class="diagram-connector">
-            <span class="connector-badge">Outbound WSS</span>
+            <span class="connector-badge">Outbound WSS / Poll</span>
             <div class="connector-line line-host-to-relay">
               <div class="connector-pulse pulse-forward"></div>
             </div>
@@ -2631,8 +2631,8 @@
                 </tr>
                 <tr>
                   <td><code>RMTE_TRANSPORT</code></td>
-                  <td><code>exec</code>, <code>mcp</code></td>
-                  <td>Force <code>ws</code> (WebSocket only), <code>https</code> (HTTPS long-polling only), or <code>auto</code> (default when unset: tries WebSocket with a 5s handshake timeout, then falls back to HTTPS polling on handshake failure).</td>
+                  <td><code>share</code>, <code>exec</code>, <code>mcp</code></td>
+                  <td>Force <code>ws</code> (WebSocket only), <code>https</code> (HTTPS long-polling only), or <code>auto</code> (default when unset: tries WebSocket with a 5s handshake timeout, then falls back to HTTPS polling on handshake failure; Web Preview is disabled when a host uses polling).</td>
                 </tr>
               </tbody>
             </table>

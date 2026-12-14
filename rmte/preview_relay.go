@@ -43,12 +43,16 @@ func handleWSProxy(w http.ResponseWriter, r *http.Request) {
 
 	_ = rawConn.SetWriteDeadline(time.Now().Add(relayWriteTimeout))
 	var proxySecret string
+	var previewEnabled bool
+	var previewGen uint64
 	if exists {
 		s.Mutex.RLock()
+		previewEnabled = s.PreviewEnabled
+		previewGen = s.PreviewGen
 		proxySecret = s.ProxySecret
 		s.Mutex.RUnlock()
 	}
-	if proxySecret == "" || subtle.ConstantTimeCompare([]byte(proxySecret), []byte(auth.ProxySecret)) != 1 {
+	if !previewEnabled || proxySecret == "" || subtle.ConstantTimeCompare([]byte(proxySecret), []byte(auth.ProxySecret)) != 1 {
 		rawConn.WriteJSON(map[string]string{
 			"type":    "error",
 			"message": "invalid proxy credentials or session not found",
@@ -75,12 +79,32 @@ func handleWSProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.SmuxMu.Lock()
-	if s.SmuxSession != nil {
-		s.SmuxSession.Close()
+	// Re-verify session identity, PreviewEnabled, PreviewGen, and secret atomically
+	// under sessionMu.RLock() -> s.Mutex.RLock() -> s.SmuxMu.Lock() so neither
+	// terminateSession nor enabled->disabled->enabled can race stale attachment.
+	sessionMu.RLock()
+	curSess := sessions[auth.SessionID]
+	stillValid := false
+	if curSess == s {
+		s.Mutex.RLock()
+		stillValid = s.PreviewEnabled && s.PreviewGen == previewGen && s.ProxySecret != "" &&
+			subtle.ConstantTimeCompare([]byte(s.ProxySecret), []byte(auth.ProxySecret)) == 1
+		if stillValid {
+			s.SmuxMu.Lock()
+			if s.SmuxSession != nil {
+				s.SmuxSession.Close()
+			}
+			s.SmuxSession = smuxClient
+			s.SmuxMu.Unlock()
+		}
+		s.Mutex.RUnlock()
 	}
-	s.SmuxSession = smuxClient
-	s.SmuxMu.Unlock()
+	sessionMu.RUnlock()
+	if !stillValid {
+		smuxClient.Close()
+		netConn.Close()
+		return
+	}
 
 	fmt.Printf("[Preview] Host proxy stream channel established for session %s\n", auth.SessionID)
 

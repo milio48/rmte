@@ -92,6 +92,7 @@ type BannerInfo struct {
 	AllowExec     bool
 	Dir           string
 	Sandbox       bool
+	Transport     string // "ws" | "https" (optional; shown when using HTTPS polling)
 }
 
 func bannerFromServe(cfg *ServeConfig, sessionID string) BannerInfo {
@@ -181,7 +182,14 @@ func printBanner(b BannerInfo) {
 		}
 	}
 
-	if b.Preview {
+	if b.Transport == pollTransportHTTPS {
+		line("Transport", "HTTPS long-polling (WebSocket fallback)")
+		if b.Preview {
+			line("Web Preview", "❌ Unavailable (disabled on HTTPS polling transport)")
+		} else {
+			line("Web Preview", "❌ Unavailable on HTTPS polling transport")
+		}
+	} else if b.Preview {
 		line("Web Preview", "✅ Enabled (Proxied reverse-proxy)")
 	}
 

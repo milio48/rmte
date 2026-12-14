@@ -28,9 +28,17 @@ const (
 	pollClientOutageThreshold = 60 * time.Second
 	pollClientMinWait         = 2
 	pollClientDefaultWait     = 20
+
+	pollHostSendBatchMaxFrames     = 64
+	pollHostSendBatchMaxBytes      = 256 * 1024
+	pollHostClientMaxPendingFrames = 512
+	pollHostClientMaxPendingBytes  = 8 * 1024 * 1024
 )
 
-var errPollUnsupported = errors.New("relay does not support HTTPS polling")
+var (
+	errPollUnsupported       = errors.New("relay does not support HTTPS polling")
+	errPollSessionTerminated = errors.New("session terminated by administrator")
+)
 
 func resolveBotTransportMode() (string, error) {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv("RMTE_TRANSPORT")))
@@ -83,6 +91,7 @@ type pollClient struct {
 	transport  *http.Transport
 	connID     string
 	pollToken  string
+	ctlMu      sync.RWMutex
 	ctl        *ctlChannel
 	waitMax    int
 
@@ -93,6 +102,14 @@ type pollClient struct {
 	sendMu    sync.Mutex
 	nextSeq   uint64
 
+	batchedSend  bool
+	jsonOrderMu  sync.Mutex // serializes WriteJSON seal+admission order across capacity waits
+	batchMu      sync.Mutex
+	batchCond    *sync.Cond
+	pending      []pollClientMsg
+	pendingBytes int
+	sendDone     chan struct{}
+
 	msgCh       chan pollClientMsg
 	lastRecvSeq uint64
 	pollDone    chan struct{}
@@ -102,7 +119,24 @@ type pollClient struct {
 }
 
 func (pc *pollClient) ctlChannel() *ctlChannel {
+	pc.ctlMu.RLock()
+	defer pc.ctlMu.RUnlock()
 	return pc.ctl
+}
+
+func (pc *pollClient) setCtlChannel(ctl *ctlChannel) {
+	pc.ctlMu.Lock()
+	pc.ctl = ctl
+	pc.ctlMu.Unlock()
+}
+
+func (pc *pollClient) abortClient() {
+	pc.cancel()
+	if pc.batchCond != nil {
+		pc.batchMu.Lock()
+		pc.batchCond.Broadcast()
+		pc.batchMu.Unlock()
+	}
 }
 
 func (pc *pollClient) setReadErr(err error) {
@@ -262,7 +296,34 @@ func (pc *pollClient) ReadMessage() (int, []byte, error) {
 	return m.msgType, m.data, nil
 }
 
+func (pc *pollClient) waitBatchSpaceLocked(incomingBytes int) error {
+	for pc.baseCtx.Err() == nil && len(pc.pending) > 0 &&
+		(len(pc.pending) >= pollHostClientMaxPendingFrames || pc.pendingBytes+incomingBytes > pollHostClientMaxPendingBytes) {
+		pc.batchCond.Wait()
+	}
+	if pc.baseCtx.Err() != nil {
+		return websocket.ErrCloseSent
+	}
+	return nil
+}
+
+func (pc *pollClient) enqueueBatchLocked(messageType int, data []byte) error {
+	if err := pc.waitBatchSpaceLocked(len(data)); err != nil {
+		return err
+	}
+	cp := append([]byte(nil), data...)
+	pc.pending = append(pc.pending, pollClientMsg{msgType: messageType, data: cp})
+	pc.pendingBytes += len(cp)
+	pc.batchCond.Signal()
+	return nil
+}
+
 func (pc *pollClient) WriteMessage(messageType int, data []byte) error {
+	if pc.batchedSend {
+		pc.batchMu.Lock()
+		defer pc.batchMu.Unlock()
+		return pc.enqueueBatchLocked(messageType, data)
+	}
 	pc.sendMu.Lock()
 	defer pc.sendMu.Unlock()
 
@@ -273,10 +334,34 @@ func (pc *pollClient) WriteMessage(messageType int, data []byte) error {
 	if messageType == websocket.BinaryMessage {
 		xType = "binary"
 	}
-	return pc.sendLocked(xType, data)
+	return pc.sendLocked(xType, data, false)
 }
 
 func (pc *pollClient) WriteJSON(v interface{}) error {
+	if pc.batchedSend {
+		// Serialize JSON writers across seal + exact-size backlog admission so
+		// neither monotonic ctl sequence order nor pendingBytes budget can break.
+		pc.jsonOrderMu.Lock()
+		defer pc.jsonOrderMu.Unlock()
+
+		var payload []byte
+		var err error
+		if ctl := pc.ctlChannel(); ctl != nil {
+			payload, err = ctl.seal(v)
+			if err != nil || payload == nil {
+				return err
+			}
+		} else {
+			payload, err = json.Marshal(v)
+			if err != nil {
+				return err
+			}
+		}
+
+		pc.batchMu.Lock()
+		defer pc.batchMu.Unlock()
+		return pc.enqueueBatchLocked(websocket.TextMessage, payload)
+	}
 	pc.sendMu.Lock()
 	defer pc.sendMu.Unlock()
 
@@ -285,8 +370,8 @@ func (pc *pollClient) WriteJSON(v interface{}) error {
 	}
 	var payload []byte
 	var err error
-	if pc.ctl != nil {
-		payload, err = pc.ctl.seal(v)
+	if ctl := pc.ctlChannel(); ctl != nil {
+		payload, err = ctl.seal(v)
 		if err != nil || payload == nil {
 			return err
 		}
@@ -296,10 +381,10 @@ func (pc *pollClient) WriteJSON(v interface{}) error {
 			return err
 		}
 	}
-	return pc.sendLocked("text", payload)
+	return pc.sendLocked("text", payload, false)
 }
 
-func (pc *pollClient) sendLocked(xType string, payload []byte) error {
+func (pc *pollClient) sendLocked(xType string, payload []byte, isBatch bool) error {
 	seq := pc.nextSeq + 1
 	seqStr := strconv.FormatUint(seq, 10)
 	sendURL := pc.baseURL + "/send"
@@ -320,12 +405,17 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 		req.Header.Set("Authorization", "Bearer "+pc.pollToken)
 		req.Header.Set("X-RMTE-Conn", pc.connID)
 		req.Header.Set("X-RMTE-Seq", seqStr)
-		req.Header.Set("X-RMTE-Frame-Type", xType)
-		req.Header.Set("X-RMTE-Type", xType)
-		if xType == "binary" {
+		if isBatch {
+			req.Header.Set("X-RMTE-Batch", "1")
 			req.Header.Set("Content-Type", "application/octet-stream")
 		} else {
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-RMTE-Frame-Type", xType)
+			req.Header.Set("X-RMTE-Type", xType)
+			if xType == "binary" {
+				req.Header.Set("Content-Type", "application/octet-stream")
+			} else {
+				req.Header.Set("Content-Type", "application/json")
+			}
 		}
 
 		resp, err := pc.httpClient.Do(req)
@@ -346,16 +436,24 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 				resp.StatusCode == http.StatusBadRequest ||
 				resp.StatusCode == http.StatusRequestEntityTooLarge {
 				isRejectPreAccept := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge
-				// 409/410/401/403 leave the transport permanently dead or out of sync;
-				// 400/413 only keeps the sequence intact if this was attempt 0 (no prior
-				// ambiguous timeout/5xx retry could have already reached the relay).
-				if !isRejectPreAccept || attempt > 0 {
-					pc.cancel()
-				}
+				var sendErr error
 				if msg := parsePollErrorMsg(respBody); msg != "" {
-					return fmt.Errorf("HTTPS send failed (HTTP %d): %s", resp.StatusCode, msg)
+					if (resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusUnauthorized) &&
+						strings.Contains(strings.ToLower(msg), "terminated by administrator") {
+						sendErr = fmt.Errorf("HTTPS send failed (HTTP %d): %w (%s)", resp.StatusCode, errPollSessionTerminated, msg)
+					} else {
+						sendErr = fmt.Errorf("HTTPS send failed (HTTP %d): %s", resp.StatusCode, msg)
+					}
+				} else {
+					sendErr = fmt.Errorf("HTTPS send failed with HTTP %d", resp.StatusCode)
 				}
-				return fmt.Errorf("HTTPS send failed with HTTP %d", resp.StatusCode)
+				// Publish definitive error before cancelling baseCtx so pollLoop
+				// cannot race ahead and record io.EOF first.
+				if !isRejectPreAccept || attempt > 0 {
+					pc.setReadErr(sendErr)
+					pc.abortClient()
+				}
+				return sendErr
 			}
 			lastErr = fmt.Errorf("HTTPS send failed with HTTP %d", resp.StatusCode)
 		} else {
@@ -375,7 +473,8 @@ func (pc *pollClient) sendLocked(xType string, payload []byte) error {
 			}
 		}
 	}
-	pc.cancel()
+	pc.setReadErr(lastErr)
+	pc.abortClient()
 	return lastErr
 }
 
@@ -393,7 +492,7 @@ func parsePollErrorMsg(body []byte) string {
 func (pc *pollClient) pollLoop() {
 	defer close(pc.pollDone)
 	defer close(pc.msgCh)
-	defer pc.cancel()
+	defer pc.abortClient()
 
 	maxCap := pollClientDefaultWait
 	if pc.waitMax < maxCap {
@@ -434,7 +533,7 @@ func (pc *pollClient) pollLoop() {
 			}
 			if time.Since(outageStart) >= pollClientOutageThreshold {
 				pc.setReadErr(fmt.Errorf("HTTPS polling lost connectivity for %v: %w", pollClientOutageThreshold, err))
-				pc.cancel()
+				pc.abortClient()
 				return
 			}
 			cleanEmptyCount = 0
@@ -450,10 +549,14 @@ func (pc *pollClient) pollLoop() {
 			continue
 		}
 
-		body, readErr := io.ReadAll(resp.Body)
+		readCap := max(int64(pollMaxBatchBytes), relayFrameReadLimit()) + 4096
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, readCap+1))
 		_ = resp.Body.Close()
 		reqCancel()
 		elapsed := time.Since(reqStart)
+		if readErr == nil && int64(len(body)) > readCap {
+			readErr = fmt.Errorf("HTTPS poll response exceeds %d byte safety limit", readCap)
+		}
 
 		if readErr != nil {
 			if pc.baseCtx.Err() != nil {
@@ -465,7 +568,7 @@ func (pc *pollClient) pollLoop() {
 			}
 			if time.Since(outageStart) >= pollClientOutageThreshold {
 				pc.setReadErr(fmt.Errorf("HTTPS polling read error for %v: %w", pollClientOutageThreshold, readErr))
-				pc.cancel()
+				pc.abortClient()
 				return
 			}
 			cleanEmptyCount = 0
@@ -484,7 +587,11 @@ func (pc *pollClient) pollLoop() {
 		switch resp.StatusCode {
 		case http.StatusGone, http.StatusUnauthorized:
 			if msg := parsePollErrorMsg(body); msg != "" {
-				pc.setReadErr(fmt.Errorf("HTTPS poll closed (%d): %s", resp.StatusCode, msg))
+				if strings.Contains(strings.ToLower(msg), "terminated by administrator") {
+					pc.setReadErr(fmt.Errorf("HTTPS poll closed (%d): %w (%s)", resp.StatusCode, errPollSessionTerminated, msg))
+				} else {
+					pc.setReadErr(fmt.Errorf("HTTPS poll closed (%d): %s", resp.StatusCode, msg))
+				}
 			} else {
 				pc.setReadErr(io.EOF)
 			}
@@ -524,7 +631,7 @@ func (pc *pollClient) pollLoop() {
 				}
 				if time.Since(outageStart) >= pollClientOutageThreshold {
 					pc.setReadErr(fmt.Errorf("HTTPS polling corrupt batch for %v: %w", pollClientOutageThreshold, parseErr))
-					pc.cancel()
+					pc.abortClient()
 					return
 				}
 				cleanEmptyCount = 0
@@ -561,7 +668,7 @@ func (pc *pollClient) pollLoop() {
 				}
 				if time.Since(outageStart) >= pollClientOutageThreshold {
 					pc.setReadErr(fmt.Errorf("HTTPS polling server errors for %v (HTTP %d)", pollClientOutageThreshold, resp.StatusCode))
-					pc.cancel()
+					pc.abortClient()
 					return
 				}
 				cleanEmptyCount = 0
@@ -590,9 +697,16 @@ type parsedPollFrame struct {
 }
 
 func parsePollBatch(body []byte) ([]parsedPollFrame, error) {
+	return parsePollBatchWithLimit(body, 0)
+}
+
+func parsePollBatchWithLimit(body []byte, maxFrames int) ([]parsedPollFrame, error) {
 	var out []parsedPollFrame
 	off := 0
 	for off < len(body) {
+		if maxFrames > 0 && len(out) >= maxFrames {
+			return nil, fmt.Errorf("batch exceeds maximum %d frames", maxFrames)
+		}
 		if off+13 > len(body) {
 			return nil, errors.New("truncated poll record header")
 		}
@@ -626,7 +740,10 @@ func parsePollBatch(body []byte) ([]parsedPollFrame, error) {
 func (pc *pollClient) Close() error {
 	pc.closeOnce.Do(func() {
 		pc.setReadErr(io.EOF)
-		pc.cancel()
+		pc.abortClient()
+		if pc.sendDone != nil {
+			<-pc.sendDone
+		}
 
 		if pc.connID != "" && pc.pollToken != "" {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -651,4 +768,198 @@ func (pc *pollClient) Close() error {
 		<-pc.pollDone
 	}
 	return nil
+}
+
+type hostAuthResp struct {
+	Type           string `json:"type"`
+	SessionID      string `json:"session_id"`
+	Message        string `json:"message"`
+	WebPath        string `json:"web_path"`
+	WSPath         string `json:"ws_path"`
+	NoWeb          bool   `json:"no_web"`
+	NoCLI          bool   `json:"no_cli"`
+	PreviewEnabled bool   `json:"preview_enabled"`
+	ProxySecret    string `json:"proxy_secret"`
+	WSProxyPath    string `json:"ws_proxy_path"`
+	ClampedBuffer  int    `json:"clamped_buffer"`
+	HostInstanceID string `json:"host_instance_id"`
+	ConnID         string `json:"conn_id"`
+	PollToken      string `json:"poll_token"`
+	WaitMaxSeconds int    `json:"wait_max_seconds"`
+}
+
+func encodePollBatch(frames []pollClientMsg) []byte {
+	var buf bytes.Buffer
+	var hdr [13]byte
+	for _, f := range frames {
+		msgCode := pollMsgText
+		if f.msgType == websocket.BinaryMessage {
+			msgCode = pollMsgBinary
+		}
+		hdr[0] = msgCode
+		// Per-record seq is 0 on client->relay batches; X-RMTE-Seq orders batches.
+		binary.BigEndian.PutUint64(hdr[1:9], 0)
+		binary.BigEndian.PutUint32(hdr[9:13], uint32(len(f.data)))
+		buf.Write(hdr[:])
+		buf.Write(f.data)
+	}
+	return buf.Bytes()
+}
+
+func (pc *pollClient) sendLoop() {
+	defer close(pc.sendDone)
+	for {
+		pc.batchMu.Lock()
+		for len(pc.pending) == 0 && pc.baseCtx.Err() == nil {
+			pc.batchCond.Wait()
+		}
+		if pc.baseCtx.Err() != nil {
+			pc.batchMu.Unlock()
+			return
+		}
+		take := 0
+		batchBytes := 0
+		for take < len(pc.pending) && take < pollHostSendBatchMaxFrames {
+			fLen := len(pc.pending[take].data)
+			if take > 0 && batchBytes+fLen > pollHostSendBatchMaxBytes {
+				break
+			}
+			batchBytes += fLen
+			take++
+		}
+		batch := make([]pollClientMsg, take)
+		copy(batch, pc.pending[:take])
+		if take == len(pc.pending) {
+			pc.pending = nil
+			pc.pendingBytes = 0
+		} else {
+			remaining := make([]pollClientMsg, len(pc.pending)-take)
+			copy(remaining, pc.pending[take:])
+			pc.pending = remaining
+			pc.pendingBytes -= batchBytes
+		}
+		pc.batchCond.Broadcast()
+		pc.batchMu.Unlock()
+
+		encoded := encodePollBatch(batch)
+		pc.sendMu.Lock()
+		err := pc.sendLocked("binary", encoded, true)
+		pc.sendMu.Unlock()
+		if err != nil {
+			pc.setReadErr(err)
+			pc.abortClient()
+			return
+		}
+	}
+}
+
+func connectHostPollClient(opts HostOptions, sessionID, authToken, hostInstanceID string) (*pollClient, hostAuthResp, error) {
+	pollBase, err := derivePollBaseURL(opts.DialURL)
+	if err != nil {
+		return nil, hostAuthResp{}, err
+	}
+
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.TLSClientConfig = buildTLSConfig(opts.Insecure)
+	httpClient := &http.Client{Transport: transport}
+
+	authBody, err := json.Marshal(map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       sessionID,
+		"auth_token":       authToken,
+		"protocol_version": protocolVersion,
+		"preview":          false,
+		"buffer":           opts.Buffer,
+		"host_instance_id": hostInstanceID,
+		"transport":        "poll",
+	})
+	if err != nil {
+		return nil, hostAuthResp{}, err
+	}
+
+	authURL := pollBase + "/auth"
+	authCtx, authCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer authCancel()
+
+	req, err := http.NewRequestWithContext(authCtx, http.MethodPost, authURL, bytes.NewReader(authBody))
+	if err != nil {
+		return nil, hostAuthResp{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, hostAuthResp{}, err
+	}
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 1*1024*1024))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		transport.CloseIdleConnections()
+		return nil, hostAuthResp{}, readErr
+	}
+
+	var authResp hostAuthResp
+	jsonErr := json.Unmarshal(respBody, &authResp)
+
+	if jsonErr == nil && authResp.Type == "error" {
+		transport.CloseIdleConnections()
+		msg := strings.TrimSpace(authResp.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return nil, hostAuthResp{}, fmt.Errorf("relay rejected host: %s", msg)
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		transport.CloseIdleConnections()
+		return nil, hostAuthResp{}, fmt.Errorf("%w (HTTP 404 from %s)", errPollUnsupported, authURL)
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		transport.CloseIdleConnections()
+		return nil, hostAuthResp{}, fmt.Errorf("HTTPS polling blocked by intermediary proxy/WAF (HTTP 403 from %s)", authURL)
+	}
+	if resp.StatusCode != http.StatusOK {
+		transport.CloseIdleConnections()
+		return nil, hostAuthResp{}, fmt.Errorf("HTTPS polling auth failed with HTTP %d from %s", resp.StatusCode, authURL)
+	}
+	if jsonErr != nil || authResp.Type != "auth_success" || authResp.ConnID == "" || authResp.PollToken == "" {
+		transport.CloseIdleConnections()
+		return nil, hostAuthResp{}, fmt.Errorf("unexpected HTTPS polling auth response from %s", authURL)
+	}
+
+	waitMax := authResp.WaitMaxSeconds
+	if waitMax <= 0 {
+		waitMax = pollWaitMaxSeconds
+	} else if waitMax > pollWaitMaxSeconds {
+		waitMax = pollWaitMaxSeconds
+	}
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	pc := &pollClient{
+		baseURL:     pollBase,
+		httpClient:  httpClient,
+		transport:   transport,
+		connID:      authResp.ConnID,
+		pollToken:   authResp.PollToken,
+		waitMax:     waitMax,
+		baseCtx:     baseCtx,
+		cancel:      cancel,
+		batchedSend: true,
+		sendDone:    make(chan struct{}),
+		msgCh:       make(chan pollClientMsg, 256),
+		pollDone:    make(chan struct{}),
+	}
+	pc.batchCond = sync.NewCond(&pc.batchMu)
+
+	go pc.sendLoop()
+	go pc.pollLoop()
+
+	return pc, authResp, nil
 }

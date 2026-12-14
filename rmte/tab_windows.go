@@ -13,11 +13,11 @@ import (
 	"github.com/UserExistsError/conpty"
 )
 
-func startPlatformTab(id byte, ws *SafeConn) (*TabSession, error) {
+func startPlatformTab(id byte, ws botTransport) (*TabSession, error) {
 	return startPlatformTabWithTitle(id, ws, fmt.Sprintf("Terminal %d", id), false)
 }
 
-func startPlatformTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) (*TabSession, error) {
+func startPlatformTabWithTitle(id byte, ws botTransport, title string, isAI bool) (*TabSession, error) {
 	if isAI {
 		pr, pw := io.Pipe()
 		tab := &TabSession{

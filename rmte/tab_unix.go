@@ -26,11 +26,11 @@ func disablePTYEcho(f *os.File) {
 	_ = unix.IoctlSetTermios(int(f.Fd()), ioctlWriteTermios, termios)
 }
 
-func startPlatformTab(id byte, ws *SafeConn) (*TabSession, error) {
+func startPlatformTab(id byte, ws botTransport) (*TabSession, error) {
 	return startPlatformTabWithTitle(id, ws, fmt.Sprintf("Terminal %d", id), false)
 }
 
-func startPlatformTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) (*TabSession, error) {
+func startPlatformTabWithTitle(id byte, ws botTransport, title string, isAI bool) (*TabSession, error) {
 	shell := "bash"
 	if os.Getenv("SHELL") != "" {
 		shell = os.Getenv("SHELL")

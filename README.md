@@ -27,7 +27,7 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
 * **AI Agent Gateway & Model Context Protocol (MCP) (`🤖`):**
   * Direct zero-dependency **Model Context Protocol (MCP)** integration over stdio (`rmte mcp`) enabling local AI coding agents (Claude Desktop, Cursor, Claude Code, Antigravity) to work directly inside remote locked-down hosts/containers.
   * 11 built-in MCP tools: `rmte_exec`, `rmte_read_file`, `rmte_write_file`, `rmte_upload_file`, `rmte_download_file`, `rmte_list_files`, `rmte_get_info`, `rmte_mkdir`, `rmte_delete_file`, `rmte_rename_file`, and `rmte_reset_ai_tab`.
-  * **Headless CLI Execution (`rmte exec`)**: Execute remote commands from local shell scripts and receive exact exit codes and clean stdout/stderr over E2EE — both `exec` and `mcp` include automatic **HTTPS long-polling fallback** when WebSocket upgrades are blocked by proxies or strict egress sandboxes.
+  * **Headless CLI Execution (`rmte exec`)**: Execute remote commands from local shell scripts and receive exact exit codes and clean stdout/stderr over E2EE — `share`, `exec`, and `mcp` all include automatic **HTTPS long-polling fallback** when WebSocket upgrades are blocked by proxies or strict egress sandboxes.
   * **Read-Only Human Spectator Protection**: Live visual feedback of AI commands in the Web IDE without allowing human spectators to disrupt the AI's PTY.
 * **Embedded Web Browser Preview (`🌐`):**
   * Built-in mini-browser directly inside the Web IDE tab bar, allowing developers to test local web apps (Vite, Next.js, React, Bun, Python, Dufs, Go, etc.) without leaving RMTE.
@@ -37,7 +37,7 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
   * **Interactive Toolbar & Responsive 390px Mobile View**: Smart address bar, navigation controls (`[◀] [▶] [⟳]`), and mobile device inspection frame.
 * **Windows Native ConPTY:**
   * Full pseudo-terminal support on Windows 10/11 using ConPTY: command history recall with arrow keys (`↑` / `↓`), horizontal cursor navigation (`←` / `→`), tab completion, and native ANSI color rendering.
-* **E2EE Terminal, Files, Commands & Chat (AES-GCM 256-bit):** Terminal I/O, file contents, control messages (file operations, `ai_exec`, chat) are encrypted and authenticated locally; the relay only routes ciphertext and never receives your password (`rmte exec` / `rmte mcp` also support automatic HTTPS long-polling fallback with identical E2EE envelopes when WebSockets are blocked). Web Preview traffic and the relay-served browser UI are the remaining places where the relay must be trusted. See the security model limits below and [SECURITY.md](SECURITY.md).
+* **E2EE Terminal, Files, Commands & Chat (AES-GCM 256-bit):** Terminal I/O, file contents, control messages (file operations, `ai_exec`, chat) are encrypted and authenticated locally; the relay only routes ciphertext and never receives your password (`rmte share`, `rmte exec`, and `rmte mcp` also support automatic HTTPS long-polling fallback with identical E2EE envelopes when WebSockets are blocked; Web Preview is disabled when a host connects via polling). Web Preview traffic and the relay-served browser UI are the remaining places where the relay must be trusted. See the security model limits below and [SECURITY.md](SECURITY.md).
 * **Single-Command Setup:** Run `rmte serve` to start a relay and host session in one process. A random password and a shareable link are printed automatically.
 * **HTTP Compatible:** Works on plain HTTP (no HTTPS required). A built-in crypto polyfill (asmcrypto.js) handles AES-GCM when `crypto.subtle` is unavailable.
 * **Shareable Links & Auto-fill UI:** Running a host session generates a web URL with pre-filled `?server=` and `?session=` parameters. The Web UI parses these and auto-focuses the password input for seamless onboarding.
@@ -337,7 +337,7 @@ Start the host session with `--allow-exec`:
 > - **Non-Interactive Stdin**: Executed commands run non-interactively (stdin is non-interactive; commands requiring input should accept CLI flags or environment variables).
 
 #### 2. Headless CLI Execution (`rmte exec`):
-Connections try WebSocket first and automatically fall back to E2EE HTTPS long-polling (`<ws-path>-poll/`) when WebSocket upgrades are blocked (auth rejections such as wrong passwords fail immediately without fallback; set `RMTE_TRANSPORT=ws|https` to force one transport — there is no extra CLI flag). Run remote commands from local shell scripts and propagate exit codes:
+Connections try WebSocket first and automatically fall back to E2EE HTTPS long-polling (`<ws-path>-poll/`) across `rmte share`, `rmte exec`, and `rmte mcp` when WebSocket upgrades are blocked (auth rejections such as wrong passwords fail immediately without fallback; set `RMTE_TRANSPORT=auto|ws|https` to control transport selection — there is no extra CLI flag; Web Preview is unavailable while a host uses polling). Run remote commands from local shell scripts and propagate exit codes:
 ```bash
 # Execute command and return remote exit code:
 ./rmte exec --id="session_id" --pass="secret" -- "uname -a"
@@ -534,7 +534,7 @@ Credentials and defaults can come from environment variables (CI/CD runners, sys
 | `RMTE_ID` | `share`, `serve`, `join`, `exec`, `mcp` | Session ID (same as `--id`). |
 | `RMTE_ADMIN_PASS` | `serve` | Relay Admin Dashboard password (same as `--admin-pass`). |
 | `RMTE_DNS_FALLBACK` | All commands | Set to `off` to never redirect DNS to public resolvers. By default only Go's built-in `127.0.0.1:53` / `[::1]:53` fallback is redirected, and only when no resolver is configured. |
-| `RMTE_TRANSPORT` | `exec`, `mcp` | Force `ws` (WebSocket only), `https` (HTTPS long-polling only), or `auto` (default when unset: tries WebSocket with a 5s handshake timeout, then falls back to HTTPS polling on handshake failure). |
+| `RMTE_TRANSPORT` | `share`, `exec`, `mcp` | Force `ws` (WebSocket only), `https` (HTTPS long-polling only), or `auto` (default when unset: tries WebSocket with a 5s handshake timeout, then falls back to HTTPS polling on handshake failure; embedded `serve` hosts stay on loopback WebSocket, and Web Preview is disabled when a host uses HTTPS polling). |
 
 > 📖 **Security Model & Reporting:** For details on our end-to-end encryption model, filesystem sandbox boundaries (`--sandbox` files $\neq$ shell container), and responsible vulnerability disclosure, please read our [SECURITY.md](SECURITY.md).
 

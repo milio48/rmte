@@ -53,6 +53,7 @@ func resetPollTestGlobals(t *testing.T) {
 
 		pollRegMu.Lock()
 		pollRegistry = make(map[string]*pollConn)
+		pollClosedReasons = make(map[string]pollClosedEntry)
 		pollRegMu.Unlock()
 
 		serverCfg = origCfg

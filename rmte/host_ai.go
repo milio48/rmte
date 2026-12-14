@@ -200,7 +200,7 @@ func cleanAIPromptOutput(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-func ensureAITab(conn *SafeConn) (byte, *TabSession, error) {
+func ensureAITab(conn botTransport) (byte, *TabSession, error) {
 	aiTabMu.Lock()
 	if aiTabActive {
 		tabsMu.RLock()
@@ -501,7 +501,7 @@ func writeBackgroundCommand(tab *TabSession, command string) {
 	_, _ = tab.WriteCloser.Write(backgroundCommandPayload(runtime.GOOS, tab.IsPipe, command))
 }
 
-func sendAIExecResult(conn *SafeConn, targetConn, requestID string, resp map[string]interface{}) {
+func sendAIExecResult(conn botTransport, targetConn, requestID string, resp map[string]interface{}) {
 	resp["type"] = "control"
 	resp["action"] = "ai_exec_result"
 	resp["target_conn"] = targetConn
@@ -511,7 +511,7 @@ func sendAIExecResult(conn *SafeConn, targetConn, requestID string, resp map[str
 	conn.WriteJSON(resp)
 }
 
-func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
+func handleAIExec(ctrl map[string]interface{}, conn botTransport) {
 	targetConn, _ := ctrl["target_conn"].(string)
 	requestID, _ := ctrl["request_id"].(string)
 	opts := getHostOptions()
@@ -650,7 +650,7 @@ func handleAIExec(ctrl map[string]interface{}, conn *SafeConn) {
 	runOnAITabAndReply(tab, command, timeoutSec, targetConn, requestID, conn)
 }
 
-func runOnAITabAndReply(tab *TabSession, command string, timeoutSec int, targetConn, requestID string, conn *SafeConn) {
+func runOnAITabAndReply(tab *TabSession, command string, timeoutSec int, targetConn, requestID string, conn botTransport) {
 	var stdout string
 	var exitCode int
 	var err error
@@ -669,7 +669,7 @@ func runOnAITabAndReply(tab *TabSession, command string, timeoutSec int, targetC
 	sendAIExecResult(conn, targetConn, requestID, resp)
 }
 
-func handleAIExecReset(targetConn string, conn *SafeConn) {
+func handleAIExecReset(targetConn string, conn botTransport) {
 	var oldTab *TabSession
 	var oldTabID byte
 	aiTabMu.Lock()
@@ -706,7 +706,7 @@ func handleAIExecReset(targetConn string, conn *SafeConn) {
 	}
 }
 
-func handleAIGetInfo(targetConn string, conn *SafeConn) {
+func handleAIGetInfo(targetConn string, conn botTransport) {
 	hostname, _ := os.Hostname()
 	wd, _ := os.Getwd()
 	if hostWorkDir != "" {

@@ -286,10 +286,19 @@ type botTransport interface {
 	WriteJSON(v interface{}) error
 	Close() error
 	ctlChannel() *ctlChannel
+	setCtlChannel(ctl *ctlChannel)
 }
 
 func (c *SafeConn) ctlChannel() *ctlChannel {
+	c.sealMu.Lock()
+	defer c.sealMu.Unlock()
 	return c.ctl
+}
+
+func (c *SafeConn) setCtlChannel(ctl *ctlChannel) {
+	c.sealMu.Lock()
+	c.ctl = ctl
+	c.sealMu.Unlock()
 }
 
 func openControlWithChannel(ctl *ctlChannel, data []byte, writeJSON func(interface{}) error) (msg map[string]interface{}, authenticated bool, err error) {
@@ -334,7 +343,7 @@ var hostCtl *ctlChannel
 
 // announceHostEpoch broadcasts a sealed ctl_hello so connected viewers learn
 // the current epoch (after start-up or a host restart within the grace period).
-func announceHostEpoch(conn *SafeConn) {
+func announceHostEpoch(conn botTransport) {
 	_ = conn.WriteJSON(map[string]interface{}{
 		"type":   "control",
 		"action": ctlHelloAction,
@@ -344,8 +353,8 @@ func announceHostEpoch(conn *SafeConn) {
 // hostAcceptControl decodes a text frame from the relay. Viewer messages must
 // arrive in a valid envelope; the only plaintext the host acts on is the
 // relay's own viewer_disconnected notice.
-func hostAcceptControl(conn *SafeConn, data []byte) (map[string]interface{}, bool) {
-	msg, authenticated, err := conn.readControl(data)
+func hostAcceptControl(conn botTransport, data []byte) (map[string]interface{}, bool) {
+	msg, authenticated, err := openControlWithChannel(conn.ctlChannel(), data, conn.WriteJSON)
 	if err != nil {
 		if errors.Is(err, errCtlStaleEpoch) && msg != nil {
 			// Sealed with an older host epoch: tell the viewer the current one.

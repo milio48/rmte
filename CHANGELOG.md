@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Host HTTPS Long-Polling Fallback
+- Extended automatic WebSocket → E2EE HTTPS long-polling fallback (`<ws-path>-poll/{auth,send,poll,close}`) to outbound hosts (`rmte share`) so hosts inside proxy/WAF/sandbox environments that block WebSocket upgrades can share sessions to browser viewers, `rmte join`, `rmte exec`, and `rmte mcp` while keeping `protocolVersion: "0.8"` and zero-knowledge E2EE intact.
+- Generalized `Session.Host` to `relayConn` (`server.go`) and host transport callsites to `botTransport` (`ctl.go`, `host.go`, `host_ai.go`, `tab_unix.go`, `tab_windows.go`, `preview_host.go`, `banner.go`) with unified `registerOrResumeHost`, `detachHostToGrace`, and atomic `routeHostFrameIfActive` helpers.
+- Added batched `X-RMTE-Batch: 1` client→relay uploads (`pollClient` in-flight pipelining up to 64 frames / 256 KB multi-frame target per POST; 512-frame / 8 MB pending backlog cap with single oversized frames permitted when empty and backpressure-safe FIFO `ctl` sealing; relay `parsePollBatchWithLimit` enforcing max 256 frames during parsing and concurrency guard on `/send`).
+- Role-aware polling mailboxes on relay: host mailboxes keep terminal input + Tab 255 (4096 frames / 64 MB backlog cap, 60s expiry, abort-on-close so terminated/superseded hosts never drain queued commands, `410 Gone` + clean host shutdown on admin termination), while viewer mailboxes remain backwards-compatible with single large file frames up to `relayFrameReadLimit()`.
+- `RMTE_TRANSPORT=auto|ws|https` now applies to `rmte share` as well as `rmte exec` and `rmte mcp` (embedded `serve` hosts stay on loopback WebSocket; `standalone` rejects polling hosts).
+- Web Preview (`/p/...`) is unavailable on HTTPS polling host connections (`preview_enabled: false`, `preview_open` returns `ok: false`, and switching `WS → Polling` tears down `runHostProxy` / `SmuxSession` and rejects delayed stale proxy attachments).
+
 ## v0.8.2
 
 Non-breaking transport fallback and reliability release. Protocol version remains `0.8`; existing hosts, relays, Web UI sessions, and CLI clients stay compatible.

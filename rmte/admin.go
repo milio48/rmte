@@ -155,16 +155,20 @@ func terminateSession(sessionID string) bool {
 		sessionMu.Unlock()
 		return false
 	}
-	delete(sessions, sessionID)
-	sessionMu.Unlock()
-
+	// Hold sessionMu while closing sess.Host under sess.Mutex so no concurrent
+	// poll /send or /poll sees session removal before closeReason is published.
 	sess.Mutex.Lock()
+	delete(sessions, sessionID)
 	if sess.ReconnectTimer != nil {
 		sess.ReconnectTimer.Stop()
 		sess.ReconnectTimer = nil
 	}
 	if sess.Host != nil {
-		_ = sess.Host.Close()
+		if pc, ok := sess.Host.(*pollConn); ok {
+			pc.closeWithReason("session terminated by administrator")
+		} else {
+			_ = sess.Host.Close()
+		}
 		sess.Host = nil
 	}
 	closeMsg, _ := json.Marshal(map[string]interface{}{
@@ -180,6 +184,7 @@ func terminateSession(sessionID string) bool {
 	}
 	recordClosedSessionLocked(sess, "Terminated by admin")
 	sess.Mutex.Unlock()
+	sessionMu.Unlock()
 
 	sess.SmuxMu.Lock()
 	if sess.SmuxSession != nil {

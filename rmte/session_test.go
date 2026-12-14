@@ -1683,8 +1683,15 @@ func TestServerRejectsDuplicateActiveHostWithDifferentInstanceID(t *testing.T) {
 	sessionMu.RLock()
 	sess := sessions["dupinst"]
 	sessionMu.RUnlock()
-	if sess == nil || sess.Host == nil || sess.HostInstanceID != "inst-a" {
-		t.Fatalf("expected Host 1 (inst-a) to remain active, got sess=%+v", sess)
+	if sess == nil {
+		t.Fatal("expected session dupinst to exist")
+	}
+	sess.Mutex.RLock()
+	activeHost := sess.Host
+	activeInst := sess.HostInstanceID
+	sess.Mutex.RUnlock()
+	if activeHost == nil || activeInst != "inst-a" {
+		t.Fatalf("expected Host 1 (inst-a) to remain active, got host=%v inst=%q", activeHost, activeInst)
 	}
 }
 

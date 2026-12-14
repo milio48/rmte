@@ -930,10 +930,11 @@ Serve modes:
 Notes:
   * If --pass is empty, a random password is generated and printed.
   * If --id is specified, must be lowercase alphanumeric (a-z, 0-9) up to 10 chars.
-  * Web Browser Preview is enabled by default for share (use --web-preview for serve).
+  * Web Browser Preview is enabled by default for share over WebSocket (use --web-preview
+    for serve; unavailable when a host connects via HTTPS polling).
   * Remote execution (exec/mcp) requires host started with --allow-exec.
-  * exec/mcp automatically fall back to HTTPS polling when WebSocket upgrades are blocked
-    by a proxy; set RMTE_TRANSPORT=ws|https to force a single transport.
+  * share/exec/mcp automatically fall back to HTTPS polling when WebSocket upgrades are
+    blocked by a proxy; set RMTE_TRANSPORT=auto|ws|https to control transport selection.
   * Default bind for serve is 127.0.0.1; use --public to bind 0.0.0.0.
 `, appVersion, defaultPublicRelay, defaultPublicRelay, defaultPort, defaultWSPath, defaultPublicRelay, defaultPublicRelay, defaultPublicRelay)
 }

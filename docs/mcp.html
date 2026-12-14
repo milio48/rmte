@@ -1171,7 +1171,7 @@ echo "Remote test status: $?"</code></pre>
       <div class="faq-item">
         <div class="faq-q"><span>🔒</span> Can the central relay server see my AI prompts or code?</div>
         <div class="faq-a">
-          No. Commands, their output and file contents are encrypted and authenticated end to end with AES-GCM 256-bit keys derived locally from the session password, which never reaches the relay. The relay only sees routing IDs, message sizes and timing (polling connections keep only a transient in-memory ciphertext mailbox deleted upon ACK or 90s expiry). (Web Preview traffic is the exception; see <a href="https://github.com/milio48/rmte/blob/main/SECURITY.md" style="color: var(--accent-cyan); text-decoration: underline;" target="_blank" rel="noopener">SECURITY.md</a>.)
+          No. Commands, their output and file contents are encrypted and authenticated end to end with AES-GCM 256-bit keys derived locally from the session password, which never reaches the relay. The relay only sees routing IDs, message sizes and timing (polling connections keep only a transient in-memory ciphertext mailbox deleted upon ACK or idle expiry: 90s for viewers, 60s for hosts). (Web Preview traffic is the exception; see <a href="https://github.com/milio48/rmte/blob/main/SECURITY.md" style="color: var(--accent-cyan); text-decoration: underline;" target="_blank" rel="noopener">SECURITY.md</a>.)
         </div>
       </div>
 
@@ -1187,7 +1187,7 @@ echo "Remote test status: $?"</code></pre>
       <div class="faq-item">
         <div class="faq-q"><span>🔀</span> What if a corporate proxy or firewall blocks WebSocket upgrades?</div>
         <div class="faq-a">
-          <code>rmte mcp</code> and <code>rmte exec</code> automatically fall back to standard E2EE HTTPS long-polling (<code>&lt;ws-path&gt;-poll/</code>) if the initial WebSocket handshake fails, with all control messages and Tab 255 file transfers still sealed end-to-end. You can force a single transport by setting <code>RMTE_TRANSPORT=ws</code> or <code>RMTE_TRANSPORT=https</code> in the process environment. Auth rejections (such as an invalid password) fail fast without falling back.
+          <code>rmte share</code>, <code>rmte mcp</code>, and <code>rmte exec</code> automatically fall back to standard E2EE HTTPS long-polling (<code>&lt;ws-path&gt;-poll/</code>) if the initial WebSocket handshake fails, with all control messages, terminal frames (host), and Tab 255 file transfers still sealed end-to-end (Web Preview is disabled while a host uses polling). Set <code>RMTE_TRANSPORT=auto|ws|https</code> in the process environment to control transport selection. Auth rejections (such as an invalid password or duplicate session) fail fast without falling back.
         </div>
       </div>
 

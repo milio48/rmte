@@ -82,13 +82,14 @@ type relayConn interface {
 
 type Session struct {
 	ID        string
-	Host      *SafeConn
+	Host      relayConn
 	Viewers   map[string]map[string]relayConn // viewerID -> connID -> Conn
 	AuthToken string                          // S4: password-derived token for access control
 	Mutex     sync.RWMutex
 
 	// Preview Proxy fields
 	PreviewEnabled bool
+	PreviewGen     uint64
 	ProxySecret    string
 	SmuxSession    *smux.Session
 	SmuxMu         sync.RWMutex
@@ -278,245 +279,29 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(relayFrameReadLimit())
 
 	if role == "host" {
-		// Standalone mode: only the embedded host (holding the internal token) may register
-		if serverCfg != nil && serverCfg.Mode == modeStandalone && auth.InternalToken != serverCfg.InternalToken {
-			conn.WriteJSON(map[string]string{"type": "error", "message": "relay disabled: server is running in standalone mode"})
-			fmt.Printf("External host rejected (standalone mode) from %s\n", r.RemoteAddr)
+		_, resolvedID, resp, _, errMsg := registerOrResumeHost(conn, clientIP, r.RemoteAddr, hostAuthRequest{
+			SessionID:       auth.SessionID,
+			AuthToken:       auth.AuthToken,
+			ProtocolVersion: auth.ProtocolVersion,
+			InternalToken:   auth.InternalToken,
+			Preview:         auth.Preview,
+			Buffer:          auth.Buffer,
+			HostInstanceID:  auth.HostInstanceID,
+			IsPoll:          false,
+		}, func(_ *Session, _ string) {
+			// Start write queue before sharing conn in Session.Host.
+			conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
+		})
+		if errMsg != "" {
+			conn.WriteJSON(map[string]string{"type": "error", "message": errMsg})
 			return
 		}
-
-		sessionMu.Lock()
-		if auth.SessionID != "" {
-			reqID := strings.ToLower(strings.TrimSpace(auth.SessionID))
-			if err := validateSessionID(reqID); err != nil {
-				sessionMu.Unlock()
-				conn.WriteJSON(map[string]string{"type": "error", "message": "invalid session_id: " + err.Error()})
-				fmt.Printf("Host rejected from %s: invalid session_id %q: %v\n", r.RemoteAddr, auth.SessionID, err)
-				return
-			}
-			if existingSess, exists := sessions[reqID]; exists {
-				// Every password holder is trusted, so the password-derived
-				// token also lets a (restarted) host resume its session.
-				if existingSess.AuthToken != "" && subtle.ConstantTimeCompare([]byte(existingSess.AuthToken), []byte(auth.AuthToken)) == 1 {
-					existingSess.Mutex.Lock()
-					if existingSess.Host != nil && (auth.HostInstanceID != "" || existingSess.HostInstanceID != "") && auth.HostInstanceID != existingSess.HostInstanceID {
-						existingSess.Mutex.Unlock()
-						sessionMu.Unlock()
-						conn.WriteJSON(map[string]string{
-							"type":    "error",
-							"message": fmt.Sprintf("session ID %q already has an active host", reqID),
-						})
-						fmt.Printf("Host rejected from %s: session ID %q already has an active host\n", r.RemoteAddr, reqID)
-						return
-					}
-					fmt.Printf("Host reconnecting for active session %s from %s. Replacing stale connection.\n", reqID, r.RemoteAddr)
-					if existingSess.ReconnectTimer != nil {
-						existingSess.ReconnectTimer.Stop()
-						existingSess.ReconnectTimer = nil
-					}
-					if existingSess.Host != nil {
-						_ = existingSess.Host.Close()
-					}
-					// Start write queue before sharing conn in existingSess.Host.
-					conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
-					existingSess.Host = conn
-					existingSess.HostIP = clientIP
-					existingSess.HostInstanceID = auth.HostInstanceID
-
-					// Notify viewers that host reconnected
-					hostUpMsg, _ := json.Marshal(map[string]interface{}{
-						"type":    "control",
-						"action":  "host_status",
-						"status":  "connected",
-						"message": "Host reconnected successfully",
-					})
-					for _, conns := range existingSess.Viewers {
-						for _, vConn := range conns {
-							_ = vConn.WriteMessage(websocket.TextMessage, hostUpMsg)
-						}
-					}
-					existingSess.Mutex.Unlock()
-
-					sessionID = reqID
-				} else {
-					sessionMu.Unlock()
-					conn.WriteJSON(map[string]string{"type": "error", "message": fmt.Sprintf("session ID %q is already in use", reqID)})
-					fmt.Printf("Host rejected from %s: session ID %q is already in use\n", r.RemoteAddr, reqID)
-					return
-				}
-			} else {
-				sessionID = reqID
-			}
-		} else {
-			for {
-				randBytes := make([]byte, 4)
-				rand.Read(randBytes)
-				cand := hex.EncodeToString(randBytes)
-				if _, exists := sessions[cand]; !exists {
-					sessionID = cand
-					break
-				}
-			}
-		}
-
-		s, isResume := sessions[sessionID]
-		var proxySecret string
-		if auth.Preview {
-			if isResume {
-				s.Mutex.Lock()
-				proxySecret = s.ProxySecret
-				if proxySecret == "" {
-					proxySecret = generatePassword(32)
-				}
-				s.PreviewEnabled = true
-				s.ProxySecret = proxySecret
-				s.Mutex.Unlock()
-			} else {
-				proxySecret = generatePassword(32)
-			}
-		}
-
-		if !isResume {
-			if serverCfg != nil && serverCfg.MaxSessions > 0 && len(sessions) >= serverCfg.MaxSessions {
-				sessionMu.Unlock()
-				conn.WriteJSON(map[string]string{
-					"type":    "error",
-					"message": fmt.Sprintf("relay session capacity reached (limit: %d sessions)", serverCfg.MaxSessions),
-				})
-				fmt.Printf("Host rejected from %s: relay session capacity reached (%d/%d)\n", r.RemoteAddr, len(sessions), serverCfg.MaxSessions)
-				return
-			}
-
-			// Start write queue before registering s in sessions.
-			conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
-			s = &Session{
-				ID:             sessionID,
-				Host:           conn,
-				Viewers:        make(map[string]map[string]relayConn),
-				AuthToken:      auth.AuthToken,
-				PreviewEnabled: auth.Preview,
-				ProxySecret:    proxySecret,
-				HostIP:         clientIP,
-				HostInstanceID: auth.HostInstanceID,
-				CreatedAt:      time.Now(),
-			}
-			sessions[sessionID] = s
-		}
-		sessionMu.Unlock()
-
-		clampedBuffer := 0
-		if maxBuf := relayMaxBufferMB(); auth.Buffer > maxBuf {
-			clampedBuffer = maxBuf
-		}
-
-		// Send back the session ID plus relay paths so the host can build correct links
-		resp := map[string]interface{}{
-			"type":           "auth_success",
-			"session_id":     sessionID,
-			"clamped_buffer": clampedBuffer,
-		}
-		if s.HostInstanceID != "" {
-			resp["host_instance_id"] = s.HostInstanceID
-		}
-		if serverCfg != nil {
-			resp["web_path"] = serverCfg.WebPath
-			resp["ws_path"] = serverCfg.WSPath
-			resp["no_web"] = serverCfg.NoWeb
-			resp["no_cli"] = serverCfg.NoCLI
-		}
-		if auth.Preview {
-			resp["preview_enabled"] = true
-			resp["proxy_secret"] = proxySecret
-			if serverCfg != nil {
-				resp["ws_proxy_path"] = serverCfg.WSPath + "-proxy"
-			}
-			resp["capabilities"] = []string{"preview_v1"}
-		}
+		sessionID = resolvedID
 		conn.WriteJSON(resp)
 
 		fmt.Printf("Host connected. Session: %s (Protocol: %s)\n", sessionID, auth.ProtocolVersion)
 
-		defer func() {
-			sessionMu.Lock()
-			sess, ok := sessions[sessionID]
-			if !ok {
-				sessionMu.Unlock()
-				return
-			}
-
-			sess.Mutex.Lock()
-			if sess.Host != conn {
-				// Socket has already been replaced by a fresher host connection
-				sess.Mutex.Unlock()
-				sessionMu.Unlock()
-				return
-			}
-
-			// Host disconnected, mark host offline and initiate grace period
-			sess.Host = nil
-			grace := getHostReconnectGracePeriod()
-			fmt.Printf("Host disconnected for session %s. Grace period active (%v)...\n", sessionID, grace)
-
-			// Notify viewers that host disconnected temporarily
-			hostDownMsg, _ := json.Marshal(map[string]interface{}{
-				"type":    "control",
-				"action":  "host_status",
-				"status":  "disconnected",
-				"message": "Host connection lost. Waiting for host to reconnect...",
-			})
-			for _, conns := range sess.Viewers {
-				for _, vConn := range conns {
-					_ = vConn.WriteMessage(websocket.TextMessage, hostDownMsg)
-				}
-			}
-
-			if sess.ReconnectTimer != nil {
-				sess.ReconnectTimer.Stop()
-			}
-
-			sess.ReconnectTimer = time.AfterFunc(grace, func() {
-				sessionMu.Lock()
-				curSess, exists := sessions[sessionID]
-				if !exists || curSess != sess {
-					sessionMu.Unlock()
-					return
-				}
-
-				sess.Mutex.Lock()
-				closed := false
-				if sess.Host == nil {
-					recordClosedSessionLocked(sess, "Host reconnect timeout expired")
-					closed = true
-					sess.SmuxMu.Lock()
-					if sess.SmuxSession != nil {
-						sess.SmuxSession.Close()
-					}
-					sess.SmuxMu.Unlock()
-
-					closeMsg, _ := json.Marshal(map[string]interface{}{
-						"type":    "control",
-						"action":  "session_closed",
-						"message": "Host disconnected permanently (reconnect timeout expired)",
-					})
-					for _, conns := range sess.Viewers {
-						for _, vConn := range conns {
-							_ = vConn.WriteMessage(websocket.TextMessage, closeMsg)
-							_ = vConn.Close()
-						}
-					}
-					delete(sessions, sessionID)
-					fmt.Printf("Host reconnect timeout (%v) expired. Session %s closed.\n", grace, sessionID)
-				}
-				sess.Mutex.Unlock()
-				sessionMu.Unlock()
-
-				if closed {
-					saveAdminState()
-				}
-			})
-			sess.Mutex.Unlock()
-			sessionMu.Unlock()
-		}()
+		defer detachHostToGrace(sessionID, conn)
 	} else {
 		// Soft restriction: clients self-declare their type, so this can be spoofed
 		if serverCfg != nil && serverCfg.NoCLI && auth.Client == "cli" {
@@ -641,6 +426,11 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
+		if role == "host" {
+			_ = routeHostFrameIfActive(s, conn, mt, data)
+			continue
+		}
+
 		msgLen := uint64(len(data))
 		atomic.AddUint64(&s.BytesRx, msgLen)
 
@@ -648,81 +438,38 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			if len(data) > 0 && data[0] == 255 {
 				atomic.AddUint64(&s.FileBytes, msgLen)
 			}
-			// Proxy binary message
-			if role == "host" {
-				// Broadcast to all viewers
-				s.Mutex.RLock()
-				vCount := 0
-				for _, conns := range s.Viewers {
-					for _, vConn := range conns {
-						vConn.WriteMessage(websocket.BinaryMessage, data)
-						vCount++
-					}
-				}
-				s.Mutex.RUnlock()
-				if vCount > 0 {
-					atomic.AddUint64(&s.BytesTx, msgLen*uint64(vCount))
-				}
-			} else {
-				// Send to host
-				s.Mutex.RLock()
-				hostConn := s.Host
-				s.Mutex.RUnlock()
-				if hostConn != nil {
-					hostConn.WriteMessage(websocket.BinaryMessage, data)
-					atomic.AddUint64(&s.BytesTx, msgLen)
-				}
+			// Send to host
+			s.Mutex.RLock()
+			hostConn := s.Host
+			s.Mutex.RUnlock()
+			if hostConn != nil {
+				hostConn.WriteMessage(websocket.BinaryMessage, data)
+				atomic.AddUint64(&s.BytesTx, msgLen)
 			}
 		} else if mt == websocket.TextMessage {
 			// Handle control messages
 			var ctrl map[string]interface{}
 			if err := json.Unmarshal(data, &ctrl); err == nil {
 				action, _ := ctrl["action"].(string)
-
-				if role == "viewer" {
-					if msgType, _ := ctrl["type"].(string); msgType == ctlEnvelopeType {
-						// Sealed viewer->host message: stamp the sender's connID so the
-						// host can address its reply. The relay cannot read the payload.
-						ctrl["target_conn"] = connID
-						s.Mutex.RLock()
-						hostConn := s.Host
-						s.Mutex.RUnlock()
-						if hostConn != nil {
-							newData, _ := json.Marshal(ctrl)
-							hostConn.WriteMessage(websocket.TextMessage, newData)
-						}
-					} else if action == "ping" {
-						conn.WriteJSON(map[string]interface{}{
-							"type":   "control",
-							"action": "pong",
-							"t":      ctrl["t"],
-						})
+				if msgType, _ := ctrl["type"].(string); msgType == ctlEnvelopeType {
+					// Sealed viewer->host message: stamp the sender's connID so the
+					// host can address its reply. The relay cannot read the payload.
+					ctrl["target_conn"] = connID
+					s.Mutex.RLock()
+					hostConn := s.Host
+					s.Mutex.RUnlock()
+					if hostConn != nil {
+						newData, _ := json.Marshal(ctrl)
+						hostConn.WriteMessage(websocket.TextMessage, newData)
 					}
-					// Anything else is dropped: viewer->host control must be sealed.
-				} else {
-					targetConn, hasTarget := ctrl["target_conn"].(string)
-
-					if hasTarget && targetConn != "" {
-						s.Mutex.RLock()
-						// Route specific JSON message to target_conn
-						for _, conns := range s.Viewers {
-							if vConn, exists := conns[targetConn]; exists {
-								vConn.WriteMessage(websocket.TextMessage, data)
-								break
-							}
-						}
-						s.Mutex.RUnlock()
-					} else {
-						s.Mutex.RLock()
-						// Broadcast to all viewers
-						for _, conns := range s.Viewers {
-							for _, vConn := range conns {
-								vConn.WriteMessage(websocket.TextMessage, data)
-							}
-						}
-						s.Mutex.RUnlock()
-					}
+				} else if action == "ping" {
+					conn.WriteJSON(map[string]interface{}{
+						"type":   "control",
+						"action": "pong",
+						"t":      ctrl["t"],
+					})
 				}
+				// Anything else is dropped: viewer->host control must be sealed.
 			}
 		}
 	}
@@ -743,4 +490,358 @@ func validateSessionID(id string) error {
 		}
 	}
 	return nil
+}
+
+type hostAuthRequest struct {
+	SessionID       string
+	AuthToken       string
+	ProtocolVersion string
+	InternalToken   string
+	Preview         bool
+	Buffer          int
+	HostInstanceID  string
+	IsPoll          bool
+}
+
+// registerOrResumeHost validates and registers (or resumes) a host connection
+// on the relay. Used by both WebSocket (handleWS) and HTTPS polling (handlePollAuth)
+// so standalone, capacity, duplicate-host, and grace-resume rules stay unified.
+func registerOrResumeHost(
+	conn relayConn,
+	clientIP, remoteAddr string,
+	req hostAuthRequest,
+	onAccept func(s *Session, sessionID string),
+) (*Session, string, map[string]interface{}, int, string) {
+	// Standalone mode: only the embedded local WebSocket host (holding InternalToken) may register.
+	// Polling never accepts internal_token.
+	if serverCfg != nil && serverCfg.Mode == modeStandalone && (req.IsPoll || req.InternalToken != serverCfg.InternalToken) {
+		fmt.Printf("External host rejected (standalone mode) from %s\n", remoteAddr)
+		return nil, "", nil, http.StatusForbidden, "relay disabled: server is running in standalone mode"
+	}
+
+	previewReq := req.Preview
+	if req.IsPoll {
+		// Phase 1: Web Preview over HTTPS polling is disabled.
+		previewReq = false
+	}
+
+	var sessionID string
+	sessionMu.Lock()
+	if req.SessionID != "" {
+		reqID := strings.ToLower(strings.TrimSpace(req.SessionID))
+		if err := validateSessionID(reqID); err != nil {
+			sessionMu.Unlock()
+			fmt.Printf("Host rejected from %s: invalid session_id %q: %v\n", remoteAddr, req.SessionID, err)
+			return nil, "", nil, http.StatusBadRequest, "invalid session_id: " + err.Error()
+		}
+		if existingSess, exists := sessions[reqID]; exists {
+			// Every password holder is trusted, so the password-derived
+			// token also lets a (restarted) host resume its session.
+			if existingSess.AuthToken != "" && subtle.ConstantTimeCompare([]byte(existingSess.AuthToken), []byte(req.AuthToken)) == 1 {
+				existingSess.Mutex.Lock()
+				if existingSess.Host != nil && (req.HostInstanceID != "" || existingSess.HostInstanceID != "") && req.HostInstanceID != existingSess.HostInstanceID {
+					existingSess.Mutex.Unlock()
+					sessionMu.Unlock()
+					fmt.Printf("Host rejected from %s: session ID %q already has an active host\n", remoteAddr, reqID)
+					return nil, "", nil, http.StatusForbidden, fmt.Sprintf("session ID %q already has an active host", reqID)
+				}
+				fmt.Printf("Host reconnecting for active session %s from %s. Replacing stale connection.\n", reqID, remoteAddr)
+				if existingSess.ReconnectTimer != nil {
+					existingSess.ReconnectTimer.Stop()
+					existingSess.ReconnectTimer = nil
+				}
+				if existingSess.Host != nil {
+					_ = existingSess.Host.Close()
+				}
+				if req.IsPoll {
+					// If the session previously had Web Preview active over WS, tear it down cleanly.
+					existingSess.PreviewEnabled = false
+					existingSess.PreviewGen++
+					existingSess.SmuxMu.Lock()
+					if existingSess.SmuxSession != nil {
+						_ = existingSess.SmuxSession.Close()
+						existingSess.SmuxSession = nil
+					}
+					existingSess.SmuxMu.Unlock()
+				}
+				if onAccept != nil {
+					onAccept(existingSess, reqID)
+				}
+				existingSess.Host = conn
+				existingSess.HostIP = clientIP
+				existingSess.HostInstanceID = req.HostInstanceID
+
+				// Notify viewers that host reconnected
+				hostUpMsg, _ := json.Marshal(map[string]interface{}{
+					"type":    "control",
+					"action":  "host_status",
+					"status":  "connected",
+					"message": "Host reconnected successfully",
+				})
+				for _, conns := range existingSess.Viewers {
+					for _, vConn := range conns {
+						_ = vConn.WriteMessage(websocket.TextMessage, hostUpMsg)
+					}
+				}
+				existingSess.Mutex.Unlock()
+
+				sessionID = reqID
+			} else {
+				sessionMu.Unlock()
+				fmt.Printf("Host rejected from %s: session ID %q is already in use\n", remoteAddr, reqID)
+				return nil, "", nil, http.StatusForbidden, fmt.Sprintf("session ID %q is already in use", reqID)
+			}
+		} else {
+			sessionID = reqID
+		}
+	} else {
+		for {
+			randBytes := make([]byte, 4)
+			rand.Read(randBytes)
+			cand := hex.EncodeToString(randBytes)
+			if _, exists := sessions[cand]; !exists {
+				sessionID = cand
+				break
+			}
+		}
+	}
+
+	s, isResume := sessions[sessionID]
+	var proxySecret string
+	if previewReq {
+		if isResume {
+			s.Mutex.Lock()
+			proxySecret = s.ProxySecret
+			if proxySecret == "" {
+				proxySecret = generatePassword(32)
+			}
+			s.PreviewEnabled = true
+			s.PreviewGen++
+			s.ProxySecret = proxySecret
+			s.Mutex.Unlock()
+		} else {
+			proxySecret = generatePassword(32)
+		}
+	}
+
+	if !isResume {
+		if serverCfg != nil && serverCfg.MaxSessions > 0 && len(sessions) >= serverCfg.MaxSessions {
+			sessionMu.Unlock()
+			fmt.Printf("Host rejected from %s: relay session capacity reached (%d/%d)\n", remoteAddr, len(sessions), serverCfg.MaxSessions)
+			return nil, "", nil, http.StatusForbidden, fmt.Sprintf("relay session capacity reached (limit: %d sessions)", serverCfg.MaxSessions)
+		}
+
+		s = &Session{
+			ID:             sessionID,
+			Host:           conn,
+			Viewers:        make(map[string]map[string]relayConn),
+			AuthToken:      req.AuthToken,
+			PreviewEnabled: previewReq,
+			PreviewGen:     1,
+			ProxySecret:    proxySecret,
+			HostIP:         clientIP,
+			HostInstanceID: req.HostInstanceID,
+			CreatedAt:      time.Now(),
+		}
+		if onAccept != nil {
+			onAccept(s, sessionID)
+		}
+		sessions[sessionID] = s
+	}
+	hostInstanceID := s.HostInstanceID
+	sessionMu.Unlock()
+
+	clampedBuffer := 0
+	if maxBuf := relayMaxBufferMB(); req.Buffer > maxBuf {
+		clampedBuffer = maxBuf
+	}
+
+	resp := map[string]interface{}{
+		"type":           "auth_success",
+		"session_id":     sessionID,
+		"clamped_buffer": clampedBuffer,
+	}
+	if hostInstanceID != "" {
+		resp["host_instance_id"] = hostInstanceID
+	}
+	if serverCfg != nil {
+		resp["web_path"] = serverCfg.WebPath
+		resp["ws_path"] = serverCfg.WSPath
+		resp["no_web"] = serverCfg.NoWeb
+		resp["no_cli"] = serverCfg.NoCLI
+	}
+	if previewReq {
+		resp["preview_enabled"] = true
+		resp["proxy_secret"] = proxySecret
+		if serverCfg != nil {
+			resp["ws_proxy_path"] = serverCfg.WSPath + "-proxy"
+		}
+		resp["capabilities"] = []string{"preview_v1"}
+	} else if req.IsPoll {
+		resp["preview_enabled"] = false
+	}
+
+	return s, sessionID, resp, http.StatusOK, ""
+}
+
+// detachHostToGrace marks a session's host offline and starts the reconnect
+// grace timer, unless sess.Host has already been replaced by a fresher connection.
+func detachHostToGrace(sessionID string, conn relayConn) {
+	sessionMu.Lock()
+	sess, ok := sessions[sessionID]
+	if !ok {
+		sessionMu.Unlock()
+		return
+	}
+
+	sess.Mutex.Lock()
+	if sess.Host != conn {
+		// Connection has already been replaced by a fresher host connection
+		sess.Mutex.Unlock()
+		sessionMu.Unlock()
+		return
+	}
+
+	// Host disconnected, mark host offline and initiate grace period
+	sess.Host = nil
+	grace := getHostReconnectGracePeriod()
+	fmt.Printf("Host disconnected for session %s. Grace period active (%v)...\n", sessionID, grace)
+
+	// Notify viewers that host disconnected temporarily
+	hostDownMsg, _ := json.Marshal(map[string]interface{}{
+		"type":    "control",
+		"action":  "host_status",
+		"status":  "disconnected",
+		"message": "Host connection lost. Waiting for host to reconnect...",
+	})
+	for _, conns := range sess.Viewers {
+		for _, vConn := range conns {
+			_ = vConn.WriteMessage(websocket.TextMessage, hostDownMsg)
+		}
+	}
+
+	if sess.ReconnectTimer != nil {
+		sess.ReconnectTimer.Stop()
+	}
+
+	sess.ReconnectTimer = time.AfterFunc(grace, func() {
+		sessionMu.Lock()
+		curSess, exists := sessions[sessionID]
+		if !exists || curSess != sess {
+			sessionMu.Unlock()
+			return
+		}
+
+		sess.Mutex.Lock()
+		closed := false
+		if sess.Host == nil {
+			recordClosedSessionLocked(sess, "Host reconnect timeout expired")
+			closed = true
+			sess.SmuxMu.Lock()
+			if sess.SmuxSession != nil {
+				sess.SmuxSession.Close()
+			}
+			sess.SmuxMu.Unlock()
+
+			closeMsg, _ := json.Marshal(map[string]interface{}{
+				"type":    "control",
+				"action":  "session_closed",
+				"message": "Host disconnected permanently (reconnect timeout expired)",
+			})
+			for _, conns := range sess.Viewers {
+				for _, vConn := range conns {
+					_ = vConn.WriteMessage(websocket.TextMessage, closeMsg)
+					_ = vConn.Close()
+				}
+			}
+			delete(sessions, sessionID)
+			fmt.Printf("Host reconnect timeout (%v) expired. Session %s closed.\n", grace, sessionID)
+		}
+		sess.Mutex.Unlock()
+		sessionMu.Unlock()
+
+		if closed {
+			saveAdminState()
+		}
+	})
+	sess.Mutex.Unlock()
+	sessionMu.Unlock()
+}
+
+// routeHostFrame distributes a single frame sent by the host (via WebSocket or
+// HTTPS polling) to the session's viewers and updates byte metrics.
+func routeHostFrame(s *Session, mt int, data []byte) {
+	_ = routeHostFrameIfActive(s, nil, mt, data)
+}
+
+// routeHostFrameIfActive distributes a host frame to s.Viewers while verifying
+// atomically under s.Mutex.RLock() that expectedHost (when non-nil) is still s.Host.
+// Returns false if expectedHost has been superseded or cleared.
+func routeHostFrameIfActive(s *Session, expectedHost relayConn, mt int, data []byte) bool {
+	msgLen := uint64(len(data))
+
+	if mt == websocket.BinaryMessage {
+		// Broadcast to all viewers
+		s.Mutex.RLock()
+		if expectedHost != nil && s.Host != expectedHost {
+			s.Mutex.RUnlock()
+			return false
+		}
+		vCount := 0
+		for _, conns := range s.Viewers {
+			for _, vConn := range conns {
+				_ = vConn.WriteMessage(websocket.BinaryMessage, data)
+				vCount++
+			}
+		}
+		s.Mutex.RUnlock()
+
+		atomic.AddUint64(&s.BytesRx, msgLen)
+		if len(data) > 0 && data[0] == 255 {
+			atomic.AddUint64(&s.FileBytes, msgLen)
+		}
+		if vCount > 0 {
+			atomic.AddUint64(&s.BytesTx, msgLen*uint64(vCount))
+		}
+		return true
+	}
+
+	if mt == websocket.TextMessage {
+		var ctrl map[string]interface{}
+		unmarshalErr := json.Unmarshal(data, &ctrl)
+		s.Mutex.RLock()
+		if expectedHost != nil && s.Host != expectedHost {
+			s.Mutex.RUnlock()
+			return false
+		}
+		if unmarshalErr == nil {
+			targetConn, hasTarget := ctrl["target_conn"].(string)
+			if hasTarget && targetConn != "" {
+				for _, conns := range s.Viewers {
+					if vConn, exists := conns[targetConn]; exists {
+						_ = vConn.WriteMessage(websocket.TextMessage, data)
+						break
+					}
+				}
+			} else {
+				for _, conns := range s.Viewers {
+					for _, vConn := range conns {
+						_ = vConn.WriteMessage(websocket.TextMessage, data)
+					}
+				}
+			}
+		}
+		s.Mutex.RUnlock()
+		atomic.AddUint64(&s.BytesRx, msgLen)
+		return true
+	}
+
+	s.Mutex.RLock()
+	active := expectedHost == nil || s.Host == expectedHost
+	s.Mutex.RUnlock()
+	if !active {
+		return false
+	}
+	atomic.AddUint64(&s.BytesRx, msgLen)
+	return true
 }

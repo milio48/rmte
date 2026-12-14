@@ -42,7 +42,7 @@ func resetHostProxySecret() {
 }
 
 // runHostProxy manages the outbound WebSocket connection to the relay for the preview data channel.
-func runHostProxy(opts HostOptions, sessionID, proxySecret, wsProxyPath string) {
+func runHostProxy(ctx context.Context, opts HostOptions, sessionID, proxySecret, wsProxyPath string) {
 	setHostProxySecret(proxySecret)
 
 	u, err := url.Parse(opts.DialURL)
@@ -52,12 +52,34 @@ func runHostProxy(opts HostOptions, sessionID, proxySecret, wsProxyPath string) 
 	}
 	u.Path = wsProxyPath
 
-	for {
-		rawConn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
+	sleepOrCancel := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+
+	for ctx.Err() == nil {
+		rawConn, _, err := websocket.DefaultDialer.DialContext(ctx, u.String(), nil)
 		if err != nil {
-			time.Sleep(3 * time.Second)
+			if !sleepOrCancel(3 * time.Second) {
+				return
+			}
 			continue
 		}
+
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = rawConn.Close()
+			case <-stopWatch:
+			}
+		}()
 
 		currentSecret := getHostProxySecret()
 		auth := map[string]string{
@@ -66,27 +88,40 @@ func runHostProxy(opts HostOptions, sessionID, proxySecret, wsProxyPath string) 
 			"session_id":   sessionID,
 			"proxy_secret": currentSecret,
 		}
+		_ = rawConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err := rawConn.WriteJSON(auth); err != nil {
+			close(stopWatch)
 			rawConn.Close()
-			time.Sleep(3 * time.Second)
+			if !sleepOrCancel(3 * time.Second) {
+				return
+			}
 			continue
 		}
+		_ = rawConn.SetWriteDeadline(time.Time{})
 
 		var authResp struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
 		}
+		_ = rawConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		if err := rawConn.ReadJSON(&authResp); err != nil || authResp.Type != "auth_success" {
+			close(stopWatch)
 			rawConn.Close()
-			time.Sleep(3 * time.Second)
+			if !sleepOrCancel(3 * time.Second) {
+				return
+			}
 			continue
 		}
+		_ = rawConn.SetReadDeadline(time.Time{})
 
 		netConn := newWSNetConn(rawConn)
 		smuxServer, err := smux.Server(netConn, createSmuxConfig())
 		if err != nil {
+			close(stopWatch)
 			rawConn.Close()
-			time.Sleep(3 * time.Second)
+			if !sleepOrCancel(3 * time.Second) {
+				return
+			}
 			continue
 		}
 
@@ -101,9 +136,12 @@ func runHostProxy(opts HostOptions, sessionID, proxySecret, wsProxyPath string) 
 			go handleHostPreviewStream(stream, sessionID)
 		}
 
+		close(stopWatch)
 		smuxServer.Close()
 		netConn.Close()
-		time.Sleep(2 * time.Second)
+		if !sleepOrCancel(2 * time.Second) {
+			return
+		}
 	}
 }
 

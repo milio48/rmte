@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -158,21 +159,34 @@ var (
 	hostChatHistory   []map[string]interface{}
 	hostChatHistoryMu sync.RWMutex
 
-	// Active host WebSocket connection (supports seamless reconnect)
-	currentHostConnMu sync.RWMutex
-	currentHostConn   *SafeConn
+	// Active host connection (WebSocket or HTTPS polling; supports seamless reconnect)
+	currentHostConnMu    sync.RWMutex
+	currentHostConn      botTransport
+	currentHostTransport string
 )
 
-func setHostConn(c *SafeConn) {
+func setHostConn(c botTransport) {
 	currentHostConnMu.Lock()
 	currentHostConn = c
 	currentHostConnMu.Unlock()
 }
 
-func getHostConn() *SafeConn {
+func getHostConn() botTransport {
 	currentHostConnMu.RLock()
 	defer currentHostConnMu.RUnlock()
 	return currentHostConn
+}
+
+func setHostTransport(t string) {
+	currentHostConnMu.Lock()
+	currentHostTransport = t
+	currentHostConnMu.Unlock()
+}
+
+func getHostTransport() string {
+	currentHostConnMu.RLock()
+	defer currentHostConnMu.RUnlock()
+	return currentHostTransport
 }
 
 const DefaultMaxChat = 50
@@ -255,7 +269,7 @@ func initEventLog(sessionID string) {
 	log.Printf("[EventLog] Logging events to %s", logPath)
 }
 
-func logEvent(conn *SafeConn, eventType, user, message string) {
+func logEvent(conn botTransport, eventType, user, message string) {
 	now := time.Now()
 	timeStr := now.Format("2006-01-02 15:04:05")
 	timeShort := now.Format("15:04:05")
@@ -327,18 +341,6 @@ func runHost(opts HostOptions) {
 		defer sessLock.Release()
 	}
 
-	u, err := url.Parse(opts.DialURL)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	rawConn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
-	if err != nil {
-		log.Fatal("Dial error:", err)
-	}
-	conn := &SafeConn{Conn: rawConn}
-	defer conn.Close()
-
 	sessionID := opts.ID
 	if sessionID == "" {
 		sessionID = randomSessionID()
@@ -353,47 +355,31 @@ func runHost(opts HostOptions) {
 	}
 	hostAuthToken = keys.authToken
 
-	// Auth as host
-	auth := map[string]interface{}{
-		"type":             "auth",
-		"role":             "host",
-		"session_id":       sessionID,
-		"auth_token":       hostAuthToken,
-		"protocol_version": protocolVersion,
-		"preview":          opts.Preview,
-		"buffer":           opts.Buffer,
-		"host_instance_id": getHostInstanceID(),
-	}
-	if opts.InternalToken != "" {
-		auth["internal_token"] = opts.InternalToken
-	}
-	conn.WriteJSON(auth)
-
-	// Wait for session ID
-	var authResp struct {
-		Type           string `json:"type"`
-		SessionID      string `json:"session_id"`
-		Message        string `json:"message"`
-		WebPath        string `json:"web_path"`
-		NoWeb          bool   `json:"no_web"`
-		NoCLI          bool   `json:"no_cli"`
-		PreviewEnabled bool   `json:"preview_enabled"`
-		ProxySecret    string `json:"proxy_secret"`
-		WSProxyPath    string `json:"ws_proxy_path"`
-		ClampedBuffer  int    `json:"clamped_buffer"`
-	}
-	if err := conn.ReadJSON(&authResp); err != nil {
-		log.Fatal("Auth failed: ", err)
-	}
-	if authResp.Type != "auth_success" {
-		msg := authResp.Message
-		if msg == "" {
-			msg = "unexpected response from relay"
+	transportMode := pollTransportWS
+	if opts.Serve == nil {
+		var tmErr error
+		transportMode, tmErr = resolveBotTransportMode()
+		if tmErr != nil {
+			fatalf("%v", tmErr)
 		}
-		fatalf("Relay rejected host: %s", msg)
 	}
+
+	conn, authResp, usedTransport, err := dialAndAuthHost(opts, sessionID, hostAuthToken, getHostInstanceID(), transportMode)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	defer func() {
+		if c := getHostConn(); c != nil {
+			_ = c.Close()
+		}
+	}()
+	setHostTransport(usedTransport)
 	if authResp.WebPath == "" {
 		authResp.WebPath = "/" // older relays
+	}
+	if usedTransport == pollTransportHTTPS && opts.Preview {
+		fmt.Printf("\n\033[33m⚠️  [Preview] Web Preview is unavailable on HTTPS polling transport; session running without preview.\033[0m\n")
+		log.Printf("[Host] Web Preview disabled: connected via HTTPS polling transport")
 	}
 
 	if authResp.ClampedBuffer > 0 && authResp.ClampedBuffer < opts.Buffer {
@@ -425,22 +411,37 @@ func runHost(opts HostOptions) {
 			AllowExec:     opts.AllowExec,
 			Dir:           opts.Dir,
 			Sandbox:       opts.Sandbox,
+			Transport:     usedTransport,
 		}
 	}
 	printBanner(info)
 
-	// Launch secondary WebSocket proxy connection for preview if enabled
-	if opts.Preview && authResp.PreviewEnabled && authResp.ProxySecret != "" {
-		proxyPath := authResp.WSProxyPath
-		if proxyPath == "" {
-			proxyPath = "/ws-rmte-proxy"
+	// Launch secondary WebSocket proxy connection for preview if enabled (WS transport only)
+	var proxyCancel context.CancelFunc
+	startPreviewProxy := func(resp hostAuthResp) {
+		if opts.Preview && resp.PreviewEnabled && resp.ProxySecret != "" {
+			proxyPath := resp.WSProxyPath
+			if proxyPath == "" {
+				proxyPath = "/ws-rmte-proxy"
+			}
+			var pctx context.Context
+			pctx, proxyCancel = context.WithCancel(context.Background())
+			go runHostProxy(pctx, opts, resp.SessionID, resp.ProxySecret, proxyPath)
 		}
-		go runHostProxy(opts, authResp.SessionID, authResp.ProxySecret, proxyPath)
 	}
+	stopPreviewProxy := func() {
+		if proxyCancel != nil {
+			proxyCancel()
+			proxyCancel = nil
+		}
+		resetHostProxySecret()
+	}
+	defer stopPreviewProxy()
+	startPreviewProxy(authResp)
 
 	// From here on every control message to viewers is sealed.
 	hostCtl = newCtlChannel(getAESGCM(), authResp.SessionID, true)
-	conn.ctl = hostCtl
+	conn.setCtlChannel(hostCtl)
 	announceHostEpoch(conn)
 
 	// Initialize Event Log file on Host
@@ -489,18 +490,31 @@ func runHost(opts HostOptions) {
 			log.Printf("[Host] Relay connection interrupted: %v", err)
 			_ = conn.Close()
 			setHostConn(nil)
+			if errors.Is(err, errPollSessionTerminated) {
+				log.Printf("[Host] Session %s terminated by administrator. Stopping host.", authResp.SessionID)
+				break
+			}
 
 			// Enter Reconnect Phase (120 seconds grace period)
-			newConn, rerr := reconnectToRelay(opts, authResp.SessionID, 120*time.Second)
+			newConn, newAuthResp, newTransport, rerr := reconnectToRelay(opts, authResp.SessionID, transportMode, 120*time.Second)
 			if rerr != nil {
 				log.Printf("[Host] Reconnect timeout (120s) exceeded: %v. Terminating host session.", rerr)
 				break
 			}
 
 			conn = newConn
+			setHostTransport(newTransport)
+			if newTransport == pollTransportHTTPS {
+				stopPreviewProxy()
+			} else if opts.Preview && newAuthResp.PreviewEnabled && newAuthResp.ProxySecret != "" {
+				setHostProxySecret(newAuthResp.ProxySecret)
+				if proxyCancel == nil {
+					startPreviewProxy(newAuthResp)
+				}
+			}
 			setHostConn(conn)
 
-			logEvent(conn, "HOST_RECONNECT", "host", fmt.Sprintf("Host session %s reconnected to relay", authResp.SessionID))
+			logEvent(conn, "HOST_RECONNECT", "host", fmt.Sprintf("Host session %s reconnected to relay (transport: %s)", authResp.SessionID, newTransport))
 			continue
 		}
 
@@ -615,7 +629,11 @@ func runHost(opts HostOptions) {
 						"port":        port,
 						"ok":          true,
 					}
-					if err := openPreviewPort(port); err != nil {
+					if getHostTransport() == pollTransportHTTPS {
+						result["ok"] = false
+						result["message"] = "Web Preview is unavailable while the host is connected via HTTPS polling"
+						logEvent(conn, "PREVIEW_DENIED", viewerName, fmt.Sprintf("Preview of port %d unavailable on HTTPS polling transport", port))
+					} else if err := openPreviewPort(port); err != nil {
 						result["ok"] = false
 						result["message"] = err.Error()
 						logEvent(conn, "PREVIEW_DENIED", viewerName, fmt.Sprintf("Preview of port %d refused: %v", port, err))
@@ -882,17 +900,115 @@ func runHost(opts HostOptions) {
 	tabsMu.Unlock()
 }
 
-func reconnectToRelay(opts HostOptions, sessionID string, timeout time.Duration) (*SafeConn, error) {
+func dialAndAuthHostWS(opts HostOptions, sessionID, authToken, hostInstanceID string, handshakeTimeout time.Duration) (*SafeConn, hostAuthResp, error) {
+	u, err := url.Parse(opts.DialURL)
+	if err != nil {
+		return nil, hostAuthResp{}, fmt.Errorf("invalid dial URL: %w", err)
+	}
+
+	dialer := *websocket.DefaultDialer
+	if handshakeTimeout > 0 {
+		dialer.HandshakeTimeout = handshakeTimeout
+	}
+	rawConn, resp, err := dialer.Dial(u.String(), nil)
+	if err != nil {
+		if resp != nil {
+			return nil, hostAuthResp{}, fmt.Errorf("%w: %v (HTTP %d)", errWSHandshake, err, resp.StatusCode)
+		}
+		return nil, hostAuthResp{}, fmt.Errorf("%w: %v", errWSHandshake, err)
+	}
+
+	conn := &SafeConn{Conn: rawConn}
+	auth := map[string]interface{}{
+		"type":             "auth",
+		"role":             "host",
+		"session_id":       sessionID,
+		"auth_token":       authToken,
+		"protocol_version": protocolVersion,
+		"preview":          opts.Preview,
+		"buffer":           opts.Buffer,
+		"host_instance_id": hostInstanceID,
+	}
+	if opts.InternalToken != "" {
+		auth["internal_token"] = opts.InternalToken
+	}
+
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := conn.WriteJSON(auth); err != nil {
+		_ = conn.Close()
+		return nil, hostAuthResp{}, fmt.Errorf("%w: failed to send auth: %v", errWSHandshake, err)
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	var authResp hostAuthResp
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	err = conn.ReadJSON(&authResp)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		_ = conn.Close()
+		return nil, hostAuthResp{}, fmt.Errorf("%w: auth read failed: %v", errWSHandshake, err)
+	}
+	if authResp.Type != "auth_success" {
+		_ = conn.Close()
+		msg := strings.TrimSpace(authResp.Message)
+		if msg == "" {
+			msg = "unexpected response from relay"
+		}
+		return nil, hostAuthResp{}, fmt.Errorf("relay rejected host: %s", msg)
+	}
+	return conn, authResp, nil
+}
+
+func dialAndAuthHost(opts HostOptions, sessionID, authToken, hostInstanceID, transportMode string) (botTransport, hostAuthResp, string, error) {
+	if opts.Serve != nil {
+		// Embedded host in serve mode always dials loopback WebSocket with InternalToken.
+		transportMode = pollTransportWS
+	}
+
+	switch transportMode {
+	case "", pollTransportAuto:
+		wsConn, authResp, wsErr := dialAndAuthHostWS(opts, sessionID, authToken, hostInstanceID, 5*time.Second)
+		if wsErr == nil {
+			return wsConn, authResp, pollTransportWS, nil
+		}
+		if !errors.Is(wsErr, errWSHandshake) {
+			return nil, hostAuthResp{}, "", wsErr
+		}
+		pollConn, pollResp, pollErr := connectHostPollClient(opts, sessionID, authToken, hostInstanceID)
+		if pollErr == nil {
+			fmt.Fprintln(os.Stderr, "[RMTE] WebSocket handshake failed; using HTTPS polling fallback for host")
+			return pollConn, pollResp, pollTransportHTTPS, nil
+		}
+		if errors.Is(pollErr, errPollUnsupported) {
+			return nil, hostAuthResp{}, "", fmt.Errorf("WebSocket handshake failed (%v) and relay does not support HTTPS polling (%v)", wsErr, pollErr)
+		}
+		return nil, hostAuthResp{}, "", fmt.Errorf("WebSocket handshake failed (%v); HTTPS polling fallback failed: %w", wsErr, pollErr)
+
+	case pollTransportWS:
+		wsConn, authResp, wsErr := dialAndAuthHostWS(opts, sessionID, authToken, hostInstanceID, 0)
+		if wsErr != nil {
+			return nil, hostAuthResp{}, "", wsErr
+		}
+		return wsConn, authResp, pollTransportWS, nil
+
+	case pollTransportHTTPS:
+		pollConn, pollResp, pollErr := connectHostPollClient(opts, sessionID, authToken, hostInstanceID)
+		if pollErr != nil {
+			return nil, hostAuthResp{}, "", pollErr
+		}
+		return pollConn, pollResp, pollTransportHTTPS, nil
+
+	default:
+		return nil, hostAuthResp{}, "", fmt.Errorf("invalid transport mode %q (use ws, https, or auto)", transportMode)
+	}
+}
+
+func reconnectToRelay(opts HostOptions, sessionID, transportMode string, timeout time.Duration) (botTransport, hostAuthResp, string, error) {
 	fmt.Printf("\n⚠️  [Host] Connection to relay lost. Keeping terminal alive, reconnecting (timeout %v)...\n", timeout)
 	log.Printf("[Host] Connection to relay lost. Keeping terminal alive, reconnecting (timeout %v)...", timeout)
 
 	deadline := time.Now().Add(timeout)
 	attempt := 0
-
-	u, err := url.Parse(opts.DialURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid dial URL: %w", err)
-	}
 
 	for time.Now().Before(deadline) {
 		attempt++
@@ -900,50 +1016,10 @@ func reconnectToRelay(opts HostOptions, sessionID string, timeout time.Duration)
 			time.Sleep(2 * time.Second)
 		}
 
-		rawConn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
+		conn, authResp, usedTransport, err := dialAndAuthHost(opts, sessionID, hostAuthToken, getHostInstanceID(), transportMode)
 		if err != nil {
-			continue
-		}
-
-		conn := &SafeConn{Conn: rawConn}
-
-		auth := map[string]interface{}{
-			"type":             "auth",
-			"role":             "host",
-			"auth_token":       hostAuthToken,
-			"protocol_version": protocolVersion,
-			"preview":          opts.Preview,
-			"session_id":       sessionID,
-			"buffer":           opts.Buffer,
-			"host_instance_id": getHostInstanceID(),
-		}
-		if opts.InternalToken != "" {
-			auth["internal_token"] = opts.InternalToken
-		}
-
-		if err := conn.WriteJSON(auth); err != nil {
-			_ = conn.Close()
-			continue
-		}
-
-		var authResp struct {
-			Type           string `json:"type"`
-			SessionID      string `json:"session_id"`
-			Message        string `json:"message"`
-			PreviewEnabled bool   `json:"preview_enabled"`
-			ProxySecret    string `json:"proxy_secret"`
-			WSProxyPath    string `json:"ws_proxy_path"`
-			ClampedBuffer  int    `json:"clamped_buffer"`
-		}
-
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		err = conn.ReadJSON(&authResp)
-		_ = conn.SetReadDeadline(time.Time{})
-
-		if err != nil || authResp.Type != "auth_success" {
-			_ = conn.Close()
-			if err == nil && authResp.Type == "error" && strings.Contains(authResp.Message, "active host") {
-				return nil, fmt.Errorf("relay rejected reconnect: %s", authResp.Message)
+			if strings.Contains(err.Error(), "active host") {
+				return nil, hostAuthResp{}, "", fmt.Errorf("relay rejected reconnect: %w", err)
 			}
 			continue
 		}
@@ -957,19 +1033,14 @@ func reconnectToRelay(opts HostOptions, sessionID string, timeout time.Duration)
 			setMaxBufferSize(opts.Buffer * 1024 * 1024)
 		}
 
-		// Update preview proxy secret if changed
-		if opts.Preview && authResp.PreviewEnabled && authResp.ProxySecret != "" {
-			setHostProxySecret(authResp.ProxySecret)
-		}
-
-		fmt.Printf("✅ [Host] Reconnected to relay successfully! Session %s resumed.\n\n", sessionID)
-		log.Printf("[Host] Reconnected to relay successfully! Session %s resumed.", sessionID)
-		conn.ctl = hostCtl
+		fmt.Printf("✅ [Host] Reconnected to relay successfully via %s! Session %s resumed.\n\n", usedTransport, sessionID)
+		log.Printf("[Host] Reconnected to relay successfully via %s! Session %s resumed.", usedTransport, sessionID)
+		conn.setCtlChannel(hostCtl)
 		announceHostEpoch(conn)
-		return conn, nil
+		return conn, authResp, usedTransport, nil
 	}
 
-	return nil, fmt.Errorf("could not reconnect within %v", timeout)
+	return nil, hostAuthResp{}, "", fmt.Errorf("could not reconnect within %v", timeout)
 }
 
 // ===== FILE MANAGER HANDLERS =====
@@ -1088,11 +1159,11 @@ func buildTabCreatedMessage(tabID byte, title, creatorID string) map[string]inte
 	return msg
 }
 
-func handleReqDir(reqPath, targetConn string, conn *SafeConn) {
+func handleReqDir(reqPath, targetConn string, conn botTransport) {
 	handleReqDirWithID(reqPath, "", targetConn, conn)
 }
 
-func handleReqDirWithID(reqPath, reqID, targetConn string, conn *SafeConn) {
+func handleReqDirWithID(reqPath, reqID, targetConn string, conn botTransport) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
 		errMsg := map[string]interface{}{
@@ -1179,7 +1250,7 @@ func handleReqDirWithID(reqPath, reqID, targetConn string, conn *SafeConn) {
 	conn.WriteJSON(resp)
 }
 
-func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn *SafeConn) {
+func handleReqReadFile(reqPath, targetConn string, transferID uint32, conn botTransport) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{
@@ -1302,11 +1373,11 @@ func checkSaveConflict(absPath, baseHash string, force bool) (string, string) {
 	return "", ""
 }
 
-func handlePrepareSave(reqPath, targetConn string, transferID uint32, conn *SafeConn) {
+func handlePrepareSave(reqPath, targetConn string, transferID uint32, conn botTransport) {
 	handlePrepareSaveWithOptions(reqPath, targetConn, transferID, "", false, conn)
 }
 
-func handlePrepareSaveWithOptions(reqPath, targetConn string, transferID uint32, baseHash string, force bool, conn *SafeConn) {
+func handlePrepareSaveWithOptions(reqPath, targetConn string, transferID uint32, baseHash string, force bool, conn botTransport) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{
@@ -1387,7 +1458,7 @@ func handlePrepareSaveWithOptions(reqPath, targetConn string, transferID uint32,
 	})
 }
 
-func handleDataChannelWrite(transferID uint32, plaintext []byte, conn *SafeConn) {
+func handleDataChannelWrite(transferID uint32, plaintext []byte, conn botTransport) {
 	pendingSaveMu.Lock()
 	ps := pendingSaves[transferID]
 	delete(pendingSaves, transferID)
@@ -1536,7 +1607,7 @@ func releaseTabID(id byte) {
 	tabsMu.Unlock()
 }
 
-func createTab(id byte, ws *SafeConn) {
+func createTab(id byte, ws botTransport) {
 	createTabWithTitle(id, ws, fmt.Sprintf("Terminal %d", id), false)
 }
 
@@ -1758,7 +1829,7 @@ func streamTabOutput(id byte, tab *TabSession, onExit func()) {
 	}()
 }
 
-func createTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) {
+func createTabWithTitle(id byte, ws botTransport, title string, isAI bool) {
 	defer releaseTabID(id)
 	tab, err := startPlatformTabWithTitle(id, ws, title, isAI)
 	if err != nil || tab == nil {
@@ -1778,11 +1849,11 @@ func createTabWithTitle(id byte, ws *SafeConn, title string, isAI bool) {
 	streamTabOutput(id, tab, nil)
 }
 
-func runWithPipes(id byte, c *exec.Cmd, ws *SafeConn) {
+func runWithPipes(id byte, c *exec.Cmd, ws botTransport) {
 	runWithPipesWithTitle(id, c, ws, fmt.Sprintf("Terminal %d", id), false)
 }
 
-func runWithPipesWithTitle(id byte, c *exec.Cmd, ws *SafeConn, title string, isAI bool) {
+func runWithPipesWithTitle(id byte, c *exec.Cmd, ws botTransport, title string, isAI bool) {
 	stdin, _ := c.StdinPipe()
 
 	// Create a pipe to merge stdout and stderr
@@ -1825,7 +1896,7 @@ func runWithPipesWithTitle(id byte, c *exec.Cmd, ws *SafeConn, title string, isA
 
 // ===== EXTENDED FILE MANAGER HANDLERS =====
 
-func handleCreateFile(reqPath, targetConn string, conn *SafeConn) {
+func handleCreateFile(reqPath, targetConn string, conn botTransport) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{
@@ -1880,7 +1951,7 @@ func handleCreateFile(reqPath, targetConn string, conn *SafeConn) {
 	})
 }
 
-func handleCreateDir(reqPath, targetConn string, conn *SafeConn) {
+func handleCreateDir(reqPath, targetConn string, conn botTransport) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{
@@ -1915,11 +1986,11 @@ func handleCreateDir(reqPath, targetConn string, conn *SafeConn) {
 	})
 }
 
-func handleRenameFile(oldPath, newPath, targetConn string, conn *SafeConn) {
+func handleRenameFile(oldPath, newPath, targetConn string, conn botTransport) {
 	handleRenameFileWithOptions(oldPath, newPath, false, targetConn, conn)
 }
 
-func handleRenameFileWithOptions(oldPath, newPath string, overwrite bool, targetConn string, conn *SafeConn) {
+func handleRenameFileWithOptions(oldPath, newPath string, overwrite bool, targetConn string, conn botTransport) {
 	absOld, err := sanitizePath(oldPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{
@@ -2003,7 +2074,7 @@ func handleRenameFileWithOptions(oldPath, newPath string, overwrite bool, target
 	})
 }
 
-func handleDeleteFile(reqPath, targetConn string, conn *SafeConn) {
+func handleDeleteFile(reqPath, targetConn string, conn botTransport) {
 	absPath, err := sanitizePath(reqPath)
 	if err != nil {
 		conn.WriteJSON(map[string]interface{}{

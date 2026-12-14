@@ -1,6 +1,6 @@
 # RMTE (v0.8.2)
 
-> Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets (hosts/viewers use WebSockets; `rmte exec` and `rmte mcp` automatically fall back to E2EE HTTPS long-polling when proxies block WebSockets).
+> Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to E2EE HTTPS long-polling when proxies block WebSockets).
 
 Base URL: https://rmte.biz.id/
 
@@ -15,7 +15,7 @@ RMTE connects a host machine to browsers, CLI TUI clients, headless automation (
 
 ## Modes & Subcommands
 
-- `rmte` / `rmte share`: Outbound host session connecting to `wss://my.rmte.biz.id/ws-rmte` (or `--server-relay=...`).
+- `rmte` / `rmte share`: Outbound host session connecting to `wss://my.rmte.biz.id/ws-rmte` (or `--server-relay=...`). Automatically falls back to E2EE HTTPS long-polling (`<ws-path>-poll/`) if WebSocket upgrade fails (`RMTE_TRANSPORT=auto|ws|https`; Web Preview is unavailable on polling transport).
 - `rmte serve --mode=standalone|hybrid|relay`: Run relay server (`standalone` = relay + local host only; `hybrid` = relay + local host + external hosts; `relay` = relay router only).
 - `rmte join`: Interactive CLI/TUI viewer.
 - `rmte exec -- <cmd>`: Headless remote command execution over E2EE with exit code propagation (`--bg` runs detached in a named tab; timeouts exit `124`). Automatically falls back to HTTPS long-polling (`<ws-path>-poll/`) if WebSocket handshake fails (`RMTE_TRANSPORT=ws|https` to force).

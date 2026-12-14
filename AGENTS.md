@@ -25,7 +25,7 @@ CI (`.github/workflows/publish.yml`) runs Go tests on Ubuntu + Windows on `push`
 
 1. **Zero-Knowledge E2EE Relay (Do Not Break):**
    - Terminal binary frames, Tab 255 file frames, and sealed control envelopes (`ctlChannel`) are encrypted/authenticated end-to-end with client-derived AES-256-GCM keys.
-   - **Never** decrypt, parse, modify, or coalesce frames inside the relay (`server.go` / `safe_conn.go` / `poll_relay.go`). Terminal stream coalescing (`byteCoalescer`) lives host-side in `host.go` *before* `encryptBinary`. Note: `pollConn` (`poll_relay.go`) checks only the unencrypted leading tab-id byte (`data[0] == 255`) on binary frames to drop terminal streams before buffering, without inspecting encrypted payloads.
+   - **Never** decrypt, parse, modify, or coalesce frames inside the relay (`server.go` / `safe_conn.go` / `poll_relay.go`). Terminal stream coalescing (`byteCoalescer`) lives host-side in `host.go` *before* `encryptBinary`. Note: for polling **viewers** (`role == "viewer"`), `pollConn` (`poll_relay.go`) checks only the unencrypted leading tab-id byte (`data[0] == 255`) on binary frames to drop terminal streams before buffering, without inspecting encrypted payloads; polling **hosts** (`role == "host"`) retain all viewer binary frames (terminal input + Tab 255).
    - Keep relay writes bounded and non-blocking (`SafeConn.startWriteQueue` and `pollConn`'s non-blocking mailbox); a stalled peer must disconnect rather than stall session locks, and `pollConn.mu` must never acquire `s.Mutex` or `sessionMu`.
 
 2. **Web Preview vs File Viewer Sandbox Tradeoff (`C1`):**
