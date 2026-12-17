@@ -330,6 +330,64 @@
       margin: 14px 0 18px;
     }
 
+    .mcp-endpoint-hero {
+      background: linear-gradient(135deg, rgba(57, 197, 207, 0.12), rgba(188, 140, 255, 0.08));
+      border: 1px solid rgba(57, 197, 207, 0.45);
+      border-radius: 10px;
+      padding: 16px 18px;
+      margin: 14px 0 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .mcp-endpoint-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .mcp-endpoint-label {
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--accent-cyan);
+    }
+
+    .mcp-endpoint-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: #0b0e14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+
+    .mcp-endpoint-link {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: var(--accent-cyan);
+      text-decoration: none;
+      word-break: break-all;
+    }
+
+    .mcp-endpoint-link:hover {
+      text-decoration: underline;
+    }
+
+    .mcp-endpoint-note {
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
     .trust-table {
       width: 100%;
       border-collapse: collapse;
@@ -1120,6 +1178,20 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="myserver"</code
           </p>
         </div>
         <span class="badge-orange">Opt-In · Plaintext at Relay</span>
+      </div>
+
+      <div class="mcp-endpoint-hero">
+        <div class="mcp-endpoint-top">
+          <span class="mcp-endpoint-label">🌐 Official Public Relay · Static MCP HTTP Endpoint</span>
+          <span class="badge-cyan">Streamable HTTP · Auth: None</span>
+        </div>
+        <div class="mcp-endpoint-row">
+          <a class="mcp-endpoint-link" href="https://my.rmte.biz.id/mcp-plaintext" target="_blank" rel="noopener">https://my.rmte.biz.id/mcp-plaintext</a>
+          <button class="copy-btn" onclick="copySnippet('https://my.rmte.biz.id/mcp-plaintext', this)">Copy URL</button>
+        </div>
+        <p class="mcp-endpoint-note">
+          Paste this URL into <strong>Gemini Web</strong> or any cloud AI connector (leaving OAuth fields blank), start your host with <code>./rmte share --mcp-http-plaintext</code>, and share your session token (<code>rmte_mcp_&lt;id&gt;.&lt;token&gt;</code>) in chat. Plaintext at the relay—avoid untrusted hosts/commands on shared relays.
+        </p>
       </div>
 
       <div class="warn-banner">
