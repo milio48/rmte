@@ -6,8 +6,8 @@ Only the latest minor release receives security updates. We strongly encourage a
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.8.x   | :white_check_mark: |
-| < 0.8.0 | :x:                |
+| 0.9.x   | :white_check_mark: |
+| < 0.9.0 | :x:                |
 
 ---
 
@@ -28,7 +28,7 @@ RMTE provides remote terminal and workspace sharing over zero-inbound WebSocket 
 ### 1. What Is and Is Not End-to-End Encrypted
 
 > [!WARNING]
-> **The relay is still partly trusted.** Terminal streams, file contents and all viewer↔host control messages are end-to-end encrypted and authenticated (v0.8.0+). However, the relay serves the browser UI and sees Web Preview traffic. A malicious relay operator (including the operator of the shared public relay `my.rmte.biz.id`) can capture the password of anyone who opens the web UI from that relay, and with it act as a viewer. On a host started with `--allow-exec`, that is equivalent to shell access. Run your own relay for anything sensitive, or use CLI/MCP clients.
+> **The relay is still partly trusted.** Terminal streams, file contents and all viewer↔host control messages are end-to-end encrypted and authenticated (v0.8.0+). However, the relay serves the browser UI, sees Web Preview traffic (`/p/...`), and sees JSON-RPC payloads on the opt-in Remote MCP HTTP channel (`/mcp-plaintext`). A malicious relay operator (including the operator of the shared public relay `my.rmte.biz.id`) can capture the password of anyone who opens the web UI from that relay, and with it act as a viewer. On a host started with `--allow-exec`, that is equivalent to shell access. Run your own relay for anything sensitive, or use CLI/MCP clients.
 
 | Channel | E2EE? | What the relay can do |
 | --- | --- | --- |
@@ -112,4 +112,3 @@ The following enhancements are planned after v0.8.0:
 1. **Memory-Hard Key Derivation**: Evaluating Argon2id (needs a WASM build in the browser) on top of the PBKDF2 + HKDF scheme shipped in v0.8.0.
 2. **Binary Frame Sequence Numbers**: Extending the replay protection of the control envelope (done in v0.8.0) to terminal and file-channel binary frames.
 3. **Self-Update Provenance Check**: Signed build provenance is published with every release; `rmte update` still verifies only `checksums.txt` and should also verify the attestation (or a Minisign signature) before replacing the binary.
-4. **Relay Rate Limiting**: Implementing IP-level and session-level throttling on public relay endpoints to mitigate resource abuse and denial of service.

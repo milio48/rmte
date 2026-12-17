@@ -1621,7 +1621,7 @@
             <img src="https://raw.githubusercontent.com/milio48/rmte/main/screenshots/login.jpeg" alt="Secure Web Viewer Login" style="max-height: 100%; max-width: 100%; object-fit: contain;">
           </div>
           <div style="margin-top: 10px; text-align: center;">
-            <span style="font-size: 0.86rem; font-weight: 600; color: var(--text); display: block;">Zero-Knowledge Web Onboarding</span>
+            <span style="font-size: 0.86rem; font-weight: 600; color: var(--text); display: block;">Client-Side E2EE Web Onboarding</span>
             <span style="font-size: 0.74rem; color: var(--text-muted);">One-click auto-fill, server relay dialer &amp; E2EE auth</span>
           </div>
         </a>
@@ -1708,7 +1708,7 @@
             </ul>
             <div class="node-subcard">
               <div class="node-subcard-title">🔐 Encrypted Routing & Admin Control</div>
-              <p>Terminal streams, files, commands and chat cross the relay sealed end to end; it only sees routing IDs, sizes and timing. Web Preview traffic and the browser UI the relay serves are not end-to-end protected, so use a relay you trust (or your own) for sensitive work &mdash; see <a href="https://github.com/milio48/rmte/blob/main/SECURITY.md" style="color: var(--accent-cyan); text-decoration: underline;" target="_blank" rel="noopener">SECURITY.md</a>. Self-hosted relays include a built-in <code>/admin</code> web dashboard for real-time bandwidth tracking, active viewer counts, and IP banning.</p>
+              <p>Terminal streams, files, commands and chat cross the relay sealed end to end; it only sees routing IDs, sizes and timing. However, <strong>Web Preview</strong> (<code>/p/...</code>), opt-in <strong>Remote MCP HTTP</strong> (<code>/mcp-plaintext</code>), and the browser UI served by the relay are not end-to-end protected&mdash;use a relay you trust (or self-host your own) for sensitive work and never enable <code>--mcp-http-plaintext</code> on untrusted community relays. See <a href="https://github.com/milio48/rmte/blob/main/SECURITY.md" style="color: var(--accent-cyan); text-decoration: underline;" target="_blank" rel="noopener">SECURITY.md</a>. Self-hosted relays include a built-in <code>/admin</code> web dashboard for real-time bandwidth tracking, active viewer counts, and IP banning.</p>
             </div>
           </div>
 

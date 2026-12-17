@@ -1197,6 +1197,9 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="myserver"</code
         <strong>1. Recommended — Per-Session Bearer:</strong> Register <code>https://&lt;relay&gt;/mcp-plaintext/&lt;mcp_id&gt;</code> with header <code>Authorization: Bearer &lt;token&gt;</code>. The token stays in connector headers and never enters AI chat history. Tool schemas match stdio <code>rmte mcp</code> (filtered by host allowlist).<br>
         <strong>2. Convenience — Static 1-URL Multi-Session:</strong> Register a single static URL <code>https://&lt;relay&gt;/mcp-plaintext</code> once, then pass the session's composite token (<code>rmte_mcp_&lt;mcp_id&gt;.&lt;token&gt;</code>) as the required <code>mcp_token</code> tool argument. Because the token appears in chat history, prefer short TTLs (e.g. <code>--mcp-http-ttl=30m</code>).
       </p>
+      <p style="font-size:0.83rem; color:var(--text-muted); margin-top:10px; line-height:1.55;">
+        <strong>Gemini Web Setup Tip:</strong> Gemini Web's <em>Connect to an MCP server</em> dialog only accepts an HTTPS URL and optional OAuth Client ID/Secret (no custom <code>Authorization</code> header field). Leave OAuth fields blank, enter the static URL <code>https://&lt;relay&gt;/mcp-plaintext</code>, click <strong>Next</strong>, and paste your session's <code>rmte_mcp_&lt;id&gt;.&lt;token&gt;</code> at the start of each chat. If your relay sits behind Cloudflare, ensure Bot Fight Mode / WAF does not block <code>POST /mcp-plaintext</code>.
+      </p>
       <p style="font-size:0.82rem; color:#f0883e; margin-top:8px;">
         <strong>Community Relay Warning:</strong> Never enable <code>--mcp-http-plaintext</code> (especially combined with <code>--allow-exec</code>) on an untrusted third-party/community relay. Once a malicious relay observes the token on the first request, it can invoke allowed tools until the token expires or is revoked. Use stdio <code>rmte mcp</code> or self-host your relay.
       </p>
