@@ -1,10 +1,72 @@
 # RMTE — Remote Terminal Relay & Cloud IDE (v0.9.1)
 
-RMTE is a real-time, multi-user remote terminal sharing system and lightweight Cloud IDE built in Go. Its core relay architecture was originally designed to be **zero-knowledge**—encrypting terminal I/O, files, and control messages end-to-end with **AES-GCM 256-bit E2EE**. As practical browser-native features (**Web Preview** and opt-in **Remote MCP HTTP**) were added, those specific channels can no longer remain zero-knowledge at the relay; see the [Architecture & Security Model](#%EF%B8%8F-architecture--security-model) section and [`SECURITY.md`](SECURITY.md) for the exact trust boundaries.
+> **☁️ Free Official Relay (`my.rmte.biz.id`)** included out of the box · **🏠 100% Self-Hostable** single Go binary
 
-It allows hosts to share terminal sessions, navigate directories using a clean absolute-path File Explorer, edit files in real-time via a multi-tab Web UI, and inspect local web servers via an embedded Mini Browser—all packed into a single binary.
+RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, and AI MCP gateway. Core terminal I/O, files, and control channels use **AES-GCM 256-bit E2EE**, while browser-native **Web Preview** and opt-in **Remote MCP HTTP** terminate TLS at the relay—see [Architecture & Security Model](#%EF%B8%8F-architecture--security-model) and [`SECURITY.md`](SECURITY.md) for trust boundaries.
+
+| Option | Relay | Command | Best For |
+| :--- | :--- | :--- | :--- |
+| **☁️ Free Official Relay** | `my.rmte.biz.id` *(hosted free by RMTE)* | `./rmte` | Zero setup, instant share, ephemeral VMs |
+| **🏠 Self-Hosted Relay** | Your own VPS / LAN (`rmte serve`) | `./rmte serve --public` | Full ownership, trusted Web Preview & `/mcp-plaintext`, custom domain, Admin Dashboard |
 
 > 🤖 **AI / LLM Docs:** See [`docs/llms.txt`](docs/llms.txt) (concise index), [`docs/llms-full.txt`](docs/llms-full.txt) (full reference), or [`AGENTS.md`](AGENTS.md) (coding-agent repo guide).
+
+---
+
+## ⚡ Instant Use Case (Free Official Relay: `my.rmte.biz.id`)
+
+### Clean / Ephemeral Run (No Local Install)
+Run directly in a temporary directory without leaving a binary behind:
+```bash
+curl -sSf https://rmte.biz.id/install.sh | sh -s run
+
+# Or run detached in the background (-q):
+curl -sSf https://rmte.biz.id/install.sh | sh -s run -q
+```
+
+### Install Globally or Download to Current Directory
+```bash
+# Install globally via npm (Node.js 18+; or run once via `npx rmte`)
+npm install -g rmte
+
+# Download binary to the current directory (Linux / macOS)
+curl -sSf https://rmte.biz.id/install.sh | sh -s download
+```
+> Other installation options (system-wide PATH install, Windows PowerShell, GitHub Releases, or building from source) are listed in [📦 Installation](#-installation).
+
+### Share or Expose a Target Machine
+Works outbound from any PC, laptop, phone (Termux), VPS, Docker container, or shared hosting with **zero open inbound ports**:
+```bash
+./rmte --id="mybox01" --pass="TypeUrPasswordxx" --allow-exec --mcp-http-plaintext --mcp-http-write -q
+```
+> 💡 **FYI:** You can also use this to reach cloud AI sandboxes or remote VMs (e.g. Gemini Web or other cloud environments) by asking the assistant to run RMTE inside the VM so it connects outbound back to you. Because `--mcp-http-plaintext` exposes MCP tool traffic to the relay and `--allow-exec` allows OS command execution, only combine them with `--pass` strong credentials on relays you trust (prefer your own relay via `--server-relay` over public relays for sensitive hosts). *DWYOR!*
+
+### Accessing an Exposed Machine
+Once the host session is running, there are four ways to interact with it:
+1. **Web UI (`E2EE ✅`):** Open the generated shareable link for browser terminal tabs, File Explorer/Editor, Activity Log, and Chat *(its optional **Web Preview** tab `/p/...` is **not E2EE** — reverse-proxied in plaintext at the relay; disable with `--web-preview=false`)*.
+2. **CLI / TUI Client (`E2EE ✅`):** Join interactively from another terminal via `rmte join`.
+3. **Remote HTTP MCP (`/mcp-plaintext`, `JSON-RPC`, `E2EE ❌`):** Opt-in HTTP connector designed for **cloud / web AI agents** that cannot spawn local binaries.
+4. **Stdio MCP (`rmte mcp`) & Headless Exec (`rmte exec`) (`E2EE ✅`):** Encrypted CLI/MCP bridges for **local AI agents and automation scripts** that can run the `rmte` binary.
+
+### Using Remote HTTP MCP (`E2EE ❌` — Plaintext at Relay)
+Example workflow with **Gemini Web / Apps**:
+1. Open [`https://gemini.google.com/devmode`](https://gemini.google.com/devmode).
+2. Create a new MCP connector pointing to **`https://my.rmte.biz.id/mcp-plaintext`** *(Static 1-URL, Auth: None)*.
+3. Copy your composite session token (`rmte_mcp_<id>.<token>`) from the host CLI banner — or open the Web IDE **Share** modal (`🔗`) to copy either the Static token or the Per-Session Bearer URL/header.
+4. Start a new chat and instruct the assistant:
+   ```text
+   Use the RMTE MCP server with mcp_token rmte_mcp_d8d35xxx9c68f.9bc22c60xxxx30a284xx349c0377xx72c6xxx652b4ae
+   ```
+5. The cloud AI agent can now inspect, edit files, and (if `--allow-exec` is set) execute commands on the target machine.
+
+### Using Stdio MCP Binary (`E2EE ✅`)
+For local agents (Claude Desktop, Cursor, Claude Code, Antigravity) running `rmte mcp` end-to-end encrypted over stdio, see the [Quick Start MCP Setup](#-ai-agent-integration-mcp--headless-cli-exec) and the full **[RMTE AI & MCP Guide](https://rmte.biz.id/mcp.html)** ([`docs/mcp.html`](docs/mcp.html)).
+
+### Headless CLI Execution (`E2EE ✅`)
+Run remote commands directly from local scripts or CI with exit-code propagation:
+```bash
+./rmte exec --id="mybox01" --pass="TypeUrPasswordxx" -- "uname -a"
+```
 
 ---
 
@@ -130,43 +192,40 @@ With `--allow-exec`, anyone holding the session password (or an active MCP HTTP 
 ## 📦 Installation
 
 ### 1-Line Quick Install & Launch
-Run RMTE instantly without manual setup. The installer detects your OS and architecture automatically:
+Auto-detects OS & architecture (more presets in the [rmte.biz.id](https://rmte.biz.id/) command builder):
 
 **Linux & macOS:**
 ```bash
-# 1. Download to current directory (default)
-curl -sSf https://rmte.biz.id/install.sh | sh
-
-# 2. Run immediately without saving to current dir (uses /tmp)
+# Download to current dir (default) / Ephemeral run / Install to PATH
+curl -sSf https://rmte.biz.id/install.sh | sh -s download
 curl -sSf https://rmte.biz.id/install.sh | sh -s run
-
-# 3. Install system-wide (~/.local/bin or /usr/local/bin)
 curl -sSf https://rmte.biz.id/install.sh | sh -s install
-
-# 4. Download and run in one shot
-curl -sSf https://rmte.biz.id/install.sh | sh -s download run
-
-# 5. Run immediately in background daemon (quiet)
-curl -sSf https://rmte.biz.id/install.sh | sh -s run -q
+# Tip: append `-q` to `run` or `download run` to start detached in background
 ```
 
 **Windows (PowerShell):**
 ```powershell
-# 1. Download to current directory (default)
+# Download to current dir (default)
 irm https://rmte.biz.id/install.ps1 | iex
 
-# 2. Run immediately from temp folder
+# Ephemeral run / Install to ~/.local/bin (User PATH)
 & ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) run
-
-# 3. Install to ~/.local/bin and add to User PATH
 & ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) install
-
-# 4. Download and run in one shot
-& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) download run
-
-# 5. Run immediately in background daemon (quiet)
-& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) run -q
 ```
+
+### npm (Node.js 18+)
+Install globally or run directly with `npx` (downloads the official pre-built binary for your OS/arch and verifies its SHA-256 checksum against `checksums.txt`):
+```bash
+# Install globally
+npm install -g rmte
+
+# Update a global npm installation
+npm update -g rmte
+
+# Or run directly without global install
+npx rmte
+```
+Direct binary installs (via `install.sh`, `install.ps1`, or GitHub Releases) update in place with `./rmte update`.
 
 ### Pre-built Binaries
 Get the latest pre-built releases for your operating system directly from the GitHub releases page:
@@ -228,21 +287,19 @@ RMTE is designed with zero frontend dependencies. All web assets in `rmte/ui/` (
 
 ## 🚀 Quick Start Guide
 
-### 0. Instant E2EE Share (Zero-Configuration)
-Run `rmte` directly without subcommands to instantly connect to the public relay `my.rmte.biz.id` with Web Preview enabled:
+### 0. Instant E2EE Share, Stop & Update
+Run `./rmte` (see [Instant Use Case](#-instant-use-case-free-official-relay-myrmtebizid) above) to connect outbound to the free official relay `my.rmte.biz.id` with zero config, or add `--id`, `--pass`, `--dir`, `--sandbox`, and `-q` for background daemons. Manage running daemons and self-updates anytime:
 ```bash
-./rmte
-```
-Or run detached in the background:
-```bash
-./rmte -q
-```
-Or with custom credentials:
-```bash
-./rmte --id="mysession" --pass="supersecret" -q
+# Stop a detached session by Session ID or PID:
+./rmte stop mysession
+
+# Direct binaries: check or upgrade and restart a running daemon seamlessly (npm users run `npm update -g rmte`):
+./rmte update --check
+./rmte update --restart
 ```
 
-### 1. Quick local session (Self-hosted standalone)
+### 1. Self-Hosted Relay: Quick Local Session (`standalone`)
+Self-host with `rmte serve` (`standalone`, `hybrid`, or `relay`) when you want full relay ownership—recommended for sensitive Web Previews, Remote MCP HTTP (`/mcp-plaintext`), private LAN/air-gapped use, custom domains, multi-VPS hubs, and the Relay Admin Dashboard:
 ```bash
 ./rmte serve
 ```
@@ -259,18 +316,27 @@ Session ID:       16fd7ce2
 Buffer limit:     1 MB
 Web Path:         /
 WS Path:          /ws-rmte
+AI Exec / MCP:    ❌ Disabled (start with --allow-exec)
 
 Shareable link (Web Version):
-  http://localhost:8048/?server=ws%3A%2F%2Flocalhost%3A8048%2Fws-rmte&session=16fd7ce2
+  http://localhost:8048/?server=ws%3A%2F%2Flocalhost%3A8048%2Fws-rmte&session=16fd7ce2#pass=YJNhJkzGHEhc
 
 Join CLI / TUI Version:
   rmte join --server-relay="ws://localhost:8048/ws-rmte" --id="16fd7ce2" --pass="YJNhJkzGHEhc"
+
+AI Agent (MCP Config) & Headless CLI Exec:
+  Disabled on host. To enable for Claude/Cursor: restart with --allow-exec
 ```
 
 ### Case 1: Single VPS (self-contained)
 One machine is both the relay and the host. External hosts are rejected.
 ```bash
+# Basic standalone public server
 ./rmte serve --public --public-url="https://rmte.example.com" --pass="supersecret123"
+
+# With Web Preview, workspace sandbox, AI exec, and password file (recommended for automation)
+./rmte serve --public --public-url="https://rmte.example.com" --pass-file="/etc/rmte.pass" \
+  --web-preview --sandbox --allow-exec --buffer=5 -q
 ```
 ```
 ┌────────────────────────────────────────────────────────┐
@@ -290,11 +356,16 @@ One machine is both the relay and the host. External hosts are rejected.
 ### Case 2: Multi-VPS (central relay + separate hosts)
 Only the relay opens a port. Hosts connect **outbound**, so they need no open ports.
 ```bash
-# VPS_1 (relay only)
-./rmte serve --mode=relay --public --public-url="https://relay.example.com"
+# VPS_1 (relay only, with proxy-aware rate limiting and buffer caps)
+./rmte serve --mode=relay --public --public-url="https://relay.example.com" \
+  --max-buffer=16 --trusted-proxies="loopback"
 
 # VPS_2, VPS_3, VPS_4 (each becomes a host with its own Session ID)
-./rmte share --server-relay="ws://relay.example.com:8048/ws-rmte" --pass="supersecret123" --buffer=5
+./rmte share --server-relay="wss://relay.example.com/ws-rmte" --pass="supersecret123" --buffer=5
+
+# Direct relay port (without TLS reverse proxy) or with AI exec + sandbox:
+./rmte share --server-relay="ws://relay.example.com:8048/ws-rmte" --pass-file="/etc/rmte.pass" \
+  --sandbox --allow-exec -q
 ```
 ```
 ┌───────────────┐   ┌───────────────┐   ┌───────────────┐
@@ -316,11 +387,16 @@ Only the relay opens a port. Hosts connect **outbound**, so they need no open po
            └─────┘       └─────┘       └────────┘
             join         browser        browser
 ```
-> Want the relay machine to also be a host? Use `--mode=hybrid` instead of `--mode=relay`.
+> Want the relay machine to also host its own local session? Use `--mode=hybrid` instead of `--mode=relay`:
+> ```bash
+> ./rmte serve --mode=hybrid --public --public-url="https://relay.example.com" --pass="supersecret123"
+> ```
 
 ### Join via CLI Client (TUI)
 ```bash
-./rmte join --server-relay="ws://relay.example.com:8048/ws-rmte" --id="a1b2c3d4" --pass="supersecret123"
+./rmte join --server-relay="wss://relay.example.com/ws-rmte" --id="a1b2c3d4" --pass="supersecret123"
+# Or with custom display name and password file (also supports ws://host:8048/ws-rmte):
+./rmte join --server-relay="ws://relay.example.com:8048/ws-rmte" --id="a1b2c3d4" --pass-file="/etc/rmte.pass" --name="Alice"
 ```
 You'll enter an interactive TUI menu:
 * `[j]` **Join Tab:** Dive into the active terminal shell (Press `Ctrl + ]` to escape).
@@ -330,20 +406,20 @@ You'll enter an interactive TUI menu:
 * `[q]` **Quit:** Disconnect gracefully.
 
 ### Join via Web Client
-Open the shareable link printed by `serve`/`share` (or browse to the relay's web path — the server URL is auto-filled).
-1. Enter the E2EE **Password** and click **Establish Connection**.
+Open the shareable link printed by `serve`/`share` (or browse to the relay's web path — the server URL is auto-filled; the `#pass=...` fragment stays client-side in your browser and is never sent to the relay).
+1. Enter (or review) the E2EE **Password** and click **Establish Connection**.
 2. Toggle the folder icon `📁` in the tab bar to access the workspace editor.
 3. Double-click the breadcrumb to input any absolute path directly.
 
 ### 🤖 AI Agent Integration (MCP & Headless CLI Exec)
-You can connect local AI coding agents (Claude Desktop, Cursor, Claude Code, Antigravity) to execute commands, read/write files, and transfer data inside remote host environments over secure E2EE with zero open inbound ports! **Fully supported on Linux, macOS, and Windows hosts.**
+You can connect both **local AI coding agents** (Claude Desktop, Cursor, Claude Code, Antigravity via E2EE stdio) and **cloud web agents** (Gemini Web, Claude Web via opt-in Remote HTTP MCP) to inspect workspaces, read/write files, and execute commands on remote hosts with zero open inbound ports! **Fully supported on Linux, macOS, and Windows hosts.**
 
 #### 1. Enable on Remote Host:
-Start the host session with `--allow-exec`:
+Start the host session with `--allow-exec` (for `rmte exec`, stdio `rmte mcp`, or shell execution; optionally add `--sandbox` to jail file tools to `--dir`):
 ```bash
-./rmte share --allow-exec
-# or for self-hosted standalone:
-./rmte serve --allow-exec
+./rmte share --allow-exec --sandbox
+# or for self-hosted standalone/hybrid:
+./rmte serve --allow-exec --sandbox
 ```
 > **Platform Execution Details:**
 > - **Linux & macOS Hosts**: Commands execute inside an isolated interactive PTY shell in tab `[AI]`.
@@ -353,18 +429,21 @@ Start the host session with `--allow-exec`:
 #### 2. Headless CLI Execution (`rmte exec`):
 Connections try WebSocket first and automatically fall back to E2EE HTTPS long-polling (`<ws-path>-poll/`) across `rmte share`, `rmte exec`, and `rmte mcp` when WebSocket upgrades are blocked (auth rejections such as wrong passwords fail immediately without fallback; set `RMTE_TRANSPORT=auto|ws|https` to control transport selection — there is no extra CLI flag; Web Preview is unavailable while a host uses polling). Run remote commands from local shell scripts and propagate exit codes:
 ```bash
-# Execute command and return remote exit code:
+# Execute command on default public relay (my.rmte.biz.id) and propagate exit code:
 ./rmte exec --id="session_id" --pass="secret" -- "uname -a"
 
-# Windows host example:
-./rmte exec --id="session_id" --pass="secret" -- "dir"
+# Target a self-hosted relay with custom timeout and password file:
+./rmte exec --server-relay="wss://relay.example.com/ws-rmte" --id="session_id" --pass-file="/etc/rmte.pass" --timeout=30 -- "dir"
+
+# Force HTTPS long-polling when behind strict WebSocket-blocking proxies:
+RMTE_TRANSPORT=https ./rmte exec --id="session_id" --pass="secret" -- "hostname"
 
 # Launch long-running commands in a dedicated background tab:
 ./rmte exec --id="session_id" --pass="secret" --bg --tab-name="DevServer" -- "npm run dev"
 ```
 
-#### 3. Model Context Protocol (MCP) Setup:
-Configure your local AI coding assistant to communicate with RMTE via stdio:
+#### 3. Model Context Protocol (MCP) Setup (E2EE Stdio):
+Configure your local AI coding assistant to communicate with RMTE over E2EE via stdio (optional `--name="my-agent"`, default presence badge is `[AI] rmte-mcp`; `--pass-file` and `RMTE_PASS` are also supported):
 
 **Claude Desktop Configuration (`claude_desktop_config.json`):**
 ```json
@@ -388,12 +467,14 @@ Add a new stdio MCP server:
 - Name: `rmte`
 - Command: `rmte mcp --server-relay=wss://my.rmte.biz.id/ws-rmte --id=<session_id> --pass=<password>`
 
-**Available MCP Tools (11):**
+<details>
+<summary><strong>Available MCP Tools (11) (click to expand)</strong></summary>
+
 * `rmte_exec`: Run shell commands in the persistent `[AI]` tab, an isolated `tab="new"`, or a dedicated background tab (timeouts exit `124`).
 * `rmte_read_file`: Read UTF-8 text from remote host files.
 * `rmte_write_file`: Write or overwrite text files on the remote host.
-* `rmte_upload_file`: Upload local files from your machine to the remote host.
-* `rmte_download_file`: Download remote files to your local machine.
+* `rmte_upload_file`: Upload local files from your machine to the remote host *(stdio MCP only)*.
+* `rmte_download_file`: Download remote files to your local machine *(stdio MCP only)*.
 * `rmte_list_files`: List directory contents on the remote host.
 * `rmte_get_info`: Inspect remote host environment metadata (OS, architecture, hostname, working directory, PID, `allow_exec`, active tabs).
 * `rmte_mkdir`: Create a directory (including missing parents) in the remote workspace.
@@ -401,24 +482,46 @@ Add a new stdio MCP server:
 * `rmte_rename_file`: Rename or move a file or directory (refuses overwrite).
 * `rmte_reset_ai_tab`: Reset the shared `[AI]` tab on the host.
 
+</details>
+
+#### 4. Remote HTTP MCP (`/mcp-plaintext`, Opt-In for Cloud Web Agents):
+For browser/cloud agents that connect over Streamable HTTP instead of spawning a local binary, the host can opt in to `/mcp-plaintext`. It is **disabled by default**, defaults to **read-only workspace inspection** confined to `--dir` (9 workspace/shell tools; upload/download stay stdio-only), and defaults to a **`4h` token TTL**.
+> ⚠️ **Trust Boundary:** Traffic hitting `/mcp-plaintext` is **plaintext at the relay** (and any CDN/reverse proxy in front of it). Your main E2EE WebSocket/polling session, terminal frames, file explorer, and viewers remain strictly end-to-end encrypted. See [SECURITY.md](SECURITY.md) before enabling `--mcp-http-write` or `--allow-exec` with untrusted relays.
+
+```bash
+# Read-only workspace access via cloud HTTP MCP (4h TTL):
+./rmte share --mcp-http-plaintext
+
+# Enable file edits (write/mkdir/rename/delete) inside workspace root:
+./rmte share --mcp-http-plaintext --mcp-http-write
+
+# Full read + write + shell execution with shorter 1h token expiry (standalone or share):
+./rmte share --mcp-http-plaintext --mcp-http-write --allow-exec --mcp-http-ttl=1h
+```
+The startup banner (and Web IDE Share modal) outputs two connection options:
+* **Per-Session Bearer (recommended):** Connector URL `https://<relay>/mcp-plaintext/<mcp_id>` with `Authorization: Bearer <token>`.
+* **Static 1-URL (for connectors without custom HTTP headers):** Connector URL `https://<relay>/mcp-plaintext` (Auth: None) paired with composite session token `rmte_mcp_<id>.<token>` (auto-revoked on session exit or `--mcp-http-ttl` expiry).
+
 > 📖 **Complete Documentation & Config Generator:** For transport details, copy-paste configs, and interactive generation, see the **[RMTE AI & MCP Guide](https://rmte.biz.id/mcp.html)** ([`docs/mcp.html`](docs/mcp.html)) or plain-text agent docs in [`docs/llms.txt`](docs/llms.txt) / [`docs/llms-full.txt`](docs/llms-full.txt).
 
 ### 🛡️ Relay Admin Dashboard
 Self-hosting your own relay server (`standalone`, `hybrid`, or `relay`)? You can enable the real-time web administration dashboard by specifying `--admin-pass`:
 ```bash
-# Start a relay server with Admin Dashboard enabled
-./rmte serve --mode=relay --public --admin-pass="supersecret123" --admin-path="/admin" -q
+# Start a relay server with Admin Dashboard enabled (plus proxy IP trust behind reverse proxies)
+./rmte serve --mode=relay --public --public-url="https://relay.example.com" \
+  --admin-pass="supersecret123" --admin-path="/admin" --trusted-proxies="loopback" -q
 ```
-Then navigate to `http://your-relay:8048/admin` in your browser and enter the password:
+Then navigate to `https://your-relay/admin` (or `http://your-relay:8048/admin`) in your browser and enter the password:
 * **Live Overview:** Real-time statistics including active sessions, connected viewers, and cumulative TX / RX bandwidth.
 * **Session Management:** Inspect active host session IDs and view connected viewer counts.
 * **Instant Termination:** Force-close suspicious or hung sessions immediately with one click (`/admin/api/terminate`).
-* **IP Banning:** Permanently ban malicious remote IP addresses in real time (`/admin/api/ban`).
-* **Custom Route:** Customize the path via `--admin-path` (e.g. `--admin-path="/control"`). It cannot collide with `/p` (Web Preview), `/favicon.ico`, or the Web UI.
+* **IP Banning:** Permanently ban malicious remote IP addresses in real time (`/admin/api/ban`) — set `--trusted-proxies` accurately when behind Nginx/Caddy/Cloudflare so bans match the real client IP.
+* **Custom Route:** Customize the path via `--admin-path` (e.g. `--admin-path="/control"`). It cannot collide with the Web UI (`--web-path`), `--ws-path` (including `-proxy` / `-poll`), `/p` (Web Preview), `/mcp-plaintext`, `/config.json`, or `/favicon.ico`.
 
 ---
 
-## 📖 Flag Reference
+<details>
+<summary><h2>📖 Flag Reference (click to expand)</h2></summary>
 
 > This reference is kept identical to the one on [rmte.biz.id](https://rmte.biz.id/).
 
@@ -435,7 +538,7 @@ Connects outbound from your local terminal workspace to an RMTE relay. Running `
 | `--sandbox`, `--dir-only` | `false` | Confine the File Explorer and file tools to `--dir` (blocks path traversal and symlink escapes). Files only: the shell is not jailed. |
 | `--buffer` | `1` (MB) | Terminal scrollback buffer and maximum file transfer size. |
 | `--max-chat` | `50` | Chat messages kept in host memory for viewers who join later (`0` disables retention). |
-| `--web-preview`, `--preview` | `true` | Embedded Web Browser Preview reverse proxy for local dev servers (e.g. ports 3000, 5173). |
+| `--web-preview`, `--preview` | `true` | Embedded Web Browser Preview reverse proxy for local dev servers (e.g. ports 3000, 5173; **plaintext at relay**, not E2EE — disable with `--web-preview=false`). |
 | `--preview-ports` | *Ports opened by viewers* | Fixed preview allowlist, e.g. `3000,5173,8000-8010`. Without it, the host only forwards ports a viewer opens explicitly (logged). |
 | `--allow-exec`, `--enable-ai` | `false` | Allow remote command execution via `rmte exec` and MCP. Commands run in a visible `[AI]` tab. |
 | `--mcp-http-plaintext` | `false` | Opt-in Streamable HTTP MCP endpoint (`/mcp-plaintext`; **plaintext at relay**, default read-only, confined to `--dir`). |
@@ -464,7 +567,7 @@ Runs an RMTE relay with the Web UI and an optional admin dashboard. Modes: `stan
 | `--sandbox`, `--dir-only` | `false` | Confine the File Explorer and file tools to `--dir` (files only; the shell is not jailed). *(Not used in `relay` mode.)* |
 | `--buffer` | `1` (MB) | Terminal scrollback buffer and maximum file transfer size. *(Not used in `relay` mode.)* |
 | `--max-chat` | `50` | Chat messages kept in host memory (`0` disables retention). *(Not used in `relay` mode.)* |
-| `--web-preview`, `--preview` | `false` | Enable the Embedded Web Browser Preview reverse proxy. |
+| `--web-preview`, `--preview` | `false` | Enable the Embedded Web Browser Preview reverse proxy (**plaintext at relay**, not E2EE). |
 | `--preview-ports` | *Ports opened by viewers* | Fixed preview allowlist, e.g. `3000,5173,8000-8010`. Without it, only ports a viewer opens explicitly are forwarded. *(Not used in `relay` mode.)* |
 | `--allow-exec`, `--enable-ai` | `false` | Allow remote command execution via `rmte exec` and MCP on the local host. *(Not used in `relay` mode.)* |
 | `--mcp-http-plaintext` | `false` | Opt-in plaintext HTTP MCP endpoint for the local host (`standalone`/`hybrid`; ignored in `relay` mode). |
@@ -521,7 +624,7 @@ Starts a stdio JSON-RPC 2.0 Model Context Protocol server so AI agents (Claude D
 | `--insecure`, `--skip-tls-verify` | `false` | Skip TLS certificate verification (self-signed relays). |
 
 ### `rmte stop` & `rmte update`
-Stops background sessions started with `-q`, and updates the binary in place from official GitHub releases (`rmte upgrade` is an alias).
+Stops background sessions started with `-q`, and updates direct binary installations in place from official GitHub releases (`rmte upgrade` is an alias). If `rmte` was installed via npm (`node_modules/rmte`), `rmte update` leaves the binary untouched and prints `npm update -g rmte`.
 
 | Command / Flag | Usage / Target | Description |
 | :--- | :--- | :--- |
@@ -532,6 +635,8 @@ Stops background sessions started with `-q`, and updates the binary in place fro
 | `rmte update --force` | Re-install | Downloads and replaces the binary even when already up to date. |
 | `rmte update --restart`, `-r` | Seamless restart | Updates, then restarts the running background session. Browsers reconnect automatically without re-entering credentials. |
 | `rmte update --skip-checksum-verify`, `--no-checksum` | Bypass integrity check | Skips SHA-256 verification against `checksums.txt`. Use with caution. |
+
+</details>
 
 ---
 
@@ -557,18 +662,3 @@ Credentials and defaults can come from environment variables (CI/CD runners, sys
 | `RMTE_TRANSPORT` | `share`, `exec`, `mcp` | Force `ws` (WebSocket only), `https` (HTTPS long-polling only), or `auto` (default when unset: tries WebSocket with a 5s handshake timeout, then falls back to HTTPS polling on handshake failure; embedded `serve` hosts stay on loopback WebSocket, and Web Preview is disabled when a host uses HTTPS polling). |
 
 > 📖 **Security Model & Reporting:** For details on our end-to-end encryption model, filesystem sandbox boundaries (`--sandbox` files $\neq$ shell container), and responsible vulnerability disclosure, please read our [SECURITY.md](SECURITY.md).
-
----
-
-<details>
-<summary><h3>🔄 Migrating from v0.3.x (click to expand)</h3></summary>
-
-| v0.3.x | v0.4.0 |
-| :--- | :--- |
-| `rmte serve --port=8080` (relay) | `rmte serve --mode=relay --public` |
-| `rmte serve --pass="x"` | `rmte serve --pass="x" --public` (standalone) |
-| `--server="ws://host:8080/ws"` | `--server-relay="ws://host:8048/ws-rmte"` |
-| Binds all interfaces | Binds `127.0.0.1` unless `--public` |
-| Protocol `0.3` | Protocol `0.4` — run the same version on relay, hosts and clients |
-
-</details>
