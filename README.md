@@ -1,4 +1,4 @@
-# RMTE — Remote Terminal Relay & Cloud IDE (v0.9.0)
+# RMTE — Remote Terminal Relay & Cloud IDE (v0.9.1)
 
 > "I love sshx, but my endless curiosity to build it from scratch got the best of me 🥲"
 
@@ -200,7 +200,7 @@ RMTE is designed with zero frontend dependencies. All web assets in `rmte/ui/` (
 3. **Build Binary with Custom Version (`-ldflags`):**
    ```bash
    cd rmte/rmte
-   go build -ldflags "-s -w -X main.appVersion=0.9.0" -o rmte
+   go build -ldflags "-s -w -X main.appVersion=0.9.1" -o rmte
    ```
 
 </details>
@@ -250,7 +250,7 @@ Or with custom credentials:
 ```
 Output:
 ```
-RMTE v0.9.0 — Mode: standalone
+RMTE v0.9.1 — Mode: standalone
 ────────────────────────────────────────────────
 Bind:             127.0.0.1:8048
 Rmte Port:        8048
@@ -440,6 +440,9 @@ Connects outbound from your local terminal workspace to an RMTE relay. Running `
 | `--web-preview`, `--preview` | `true` | Embedded Web Browser Preview reverse proxy for local dev servers (e.g. ports 3000, 5173). |
 | `--preview-ports` | *Ports opened by viewers* | Fixed preview allowlist, e.g. `3000,5173,8000-8010`. Without it, the host only forwards ports a viewer opens explicitly (logged). |
 | `--allow-exec`, `--enable-ai` | `false` | Allow remote command execution via `rmte exec` and MCP. Commands run in a visible `[AI]` tab. |
+| `--mcp-http-plaintext` | `false` | Opt-in Streamable HTTP MCP endpoint (`/mcp-plaintext`; **plaintext at relay**, default read-only, confined to `--dir`). |
+| `--mcp-http-write` | `false` | Allow file writes/mkdir/rename/delete via `--mcp-http-plaintext` (requires `--mcp-http-plaintext`). |
+| `--mcp-http-ttl` | `4h` | Token lifetime for `--mcp-http-plaintext` (`0` = session lifetime). |
 | `-q`, `--quiet` | `false` | Run in the background: print connection info and PID, then return to the shell. |
 | `--insecure`, `--skip-tls-verify` | `false` | Skip TLS certificate verification (self-signed relays). Process-wide, also affects update downloads. |
 
@@ -466,9 +469,12 @@ Runs an RMTE relay with the Web UI and an optional admin dashboard. Modes: `stan
 | `--web-preview`, `--preview` | `false` | Enable the Embedded Web Browser Preview reverse proxy. |
 | `--preview-ports` | *Ports opened by viewers* | Fixed preview allowlist, e.g. `3000,5173,8000-8010`. Without it, only ports a viewer opens explicitly are forwarded. *(Not used in `relay` mode.)* |
 | `--allow-exec`, `--enable-ai` | `false` | Allow remote command execution via `rmte exec` and MCP on the local host. *(Not used in `relay` mode.)* |
+| `--mcp-http-plaintext` | `false` | Opt-in plaintext HTTP MCP endpoint for the local host (`standalone`/`hybrid`; ignored in `relay` mode). |
+| `--mcp-http-write` | `false` | Allow workspace file mutations over `--mcp-http-plaintext` (`standalone`/`hybrid`). |
+| `--mcp-http-ttl` | `4h` | Token lifetime for `--mcp-http-plaintext` (`0` = session lifetime). |
 | `-q`, `--quiet` | `false` | Run in the background and print the process PID. |
 | `--admin-pass`, `--password-admin` | *Disabled (empty)* | Enables the Relay Admin Dashboard (live sessions, traffic, termination, IP bans). Failed logins are rate-limited. |
-| `--admin-path`, `--path-admin` | `/admin` | HTTP path of the Relay Admin Dashboard. Cannot collide with `/p` (Web Preview), `/favicon.ico` or the Web UI. |
+| `--admin-path`, `--path-admin` | `/admin` | HTTP path of the Relay Admin Dashboard. Cannot collide with `/p` (Web Preview), `/mcp-plaintext`, `/favicon.ico` or the Web UI. |
 | `--max-buffer` | `0` (= 256 MB) | Largest host buffer accepted per session, also bounding WebSocket frame size. Larger host requests are clamped. Lower it for multi-tenant relays. |
 | `--max-sessions` | `100` (`0` = unlimited) | Maximum concurrent sessions. New sessions over the limit are rejected; host reconnects are always allowed. |
 | `--max-viewers` | `50` (`0` = unlimited) | Maximum viewer connections per session, across all viewers and tabs. |

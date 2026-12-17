@@ -1,6 +1,6 @@
-# RMTE (v0.9.0)
+# RMTE (v0.9.1)
 
-> Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) over outbound WebSockets (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to E2EE HTTPS long-polling when proxies block WebSockets).
+> Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) on core channels (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to E2EE HTTPS long-polling when proxies block WebSockets; opt-in Remote MCP HTTP `/mcp-plaintext` and Web Preview `/p/...` are plaintext at the relay).
 
 Base URL: https://rmte.biz.id/
 
@@ -23,7 +23,7 @@ RMTE connects a host machine to browsers, CLI TUI clients, headless automation (
 - `rmte stop <session_id|pid>`: Stop a background daemon started with `-q`.
 - `rmte update`: Self-update binary from GitHub releases (`checksums.txt` SHA-256 verified fail-closed).
 
-## MCP Server (`rmte mcp`, stdio, 11 tools)
+## MCP Server (`rmte mcp`, stdio, 11 tools, E2EE)
 
 Requires `--allow-exec` on the target host. Transport is stdio JSON-RPC 2.0 (`protocolVersion: 2025-03-26`).
 
@@ -38,6 +38,10 @@ Requires `--allow-exec` on the target host. Transport is stdio JSON-RPC 2.0 (`pr
 - `rmte_delete_file` (`path` req)
 - `rmte_rename_file` (`old_path` req, `new_path` req)
 - `rmte_reset_ai_tab` (no args)
+
+## Remote MCP HTTP (`/mcp-plaintext`, opt-in, plaintext at relay)
+
+Optional Streamable HTTP JSON-RPC 2.0 endpoint on the relay for web AI connectors (Gemini Web, Claude Web) without OAuth or external tunnels. Disabled by default (`--mcp-http-plaintext`); default exposes 3 read-only tools confined to `--dir` (`--mcp-http-write` enables file mutations; `--allow-exec` enables `rmte_exec`/`rmte_reset_ai_tab`; upload/download excluded). Supports Per-Session Bearer (`POST /mcp-plaintext/<mcp_id>` with `Authorization: Bearer <token>`, recommended) and Static 1-URL Multi-Session (`POST /mcp-plaintext` passing `mcp_token: "rmte_mcp_<id>.<token>"` in tool arguments). Because TLS terminates at the relay/CDN, never enable `--mcp-http-plaintext` on untrusted community relays.
 
 ## Links
 

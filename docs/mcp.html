@@ -659,7 +659,7 @@
     <a href="index.html" class="brand">
       <img src="rmte.svg" alt="RMTE Logo" width="28" height="28">
       <span>RMTE</span>
-      <span class="brand-badge">v0.9.0</span>
+      <span class="brand-badge">v0.9.1</span>
     </a>
     <div class="nav-links">
       <a href="index.html" class="nav-link">
@@ -1171,9 +1171,9 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="myserver"</code
       </h3>
       <p style="font-size:0.83rem; color:var(--text-muted); margin-bottom:10px;">
         The endpoint is disabled unless the host explicitly passes <code>--mcp-http-plaintext</code>.
-        By default, only 3 read-only tools are exposed (<code>rmte_get_info</code>, <code>rmte_list_files</code>, <code>rmte_read_file</code>), strictly path-jailed to <code>--dir</code>.
-        Add <code>--mcp-http-write</code> for file edits (<code>rmte_write_file</code>, <code>rmte_mkdir</code>, <code>rmte_rename_file</code>, <code>rmte_delete_file</code>), and <code>--allow-exec</code> for <code>rmte_exec</code> / <code>rmte_reset_ai_tab</code>.
-        <code>rmte_upload_file</code> and <code>rmte_download_file</code> are always excluded on HTTP.
+        By default, only 3 read-only tools are exposed (<code>rmte_get_info</code>, <code>rmte_list_files</code>, <code>rmte_read_file</code>), strictly path-jailed to <code>--dir</code> (and blocking internal <code>rmte-*</code> files and root deletion).
+        Add <code>--mcp-http-write</code> for file edits (<code>rmte_write_file</code>, <code>rmte_mkdir</code>, <code>rmte_rename_file</code> with anti-overwrite check, <code>rmte_delete_file</code>), and <code>--allow-exec</code> for <code>rmte_exec</code> / <code>rmte_reset_ai_tab</code>.
+        <code>rmte_upload_file</code> and <code>rmte_download_file</code> are always excluded on HTTP. Invalid token probes use a dedicated MCP rate limiter (<code>429</code> backoff) isolated from regular E2EE session auth, and the Web IDE <strong>Share Session</strong> modal fetches connection info over the sealed E2EE channel (showing <code>Disabled</code>, <code>Unsupported</code>, or active URLs/tokens).
       </p>
       <div class="snippet-container">
         <div class="snippet-header">

@@ -32,7 +32,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "RMTE",
-    "softwareVersion": "0.9.0",
+    "softwareVersion": "0.9.1",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, Windows, macOS, Android",
     "url": "https://rmte.biz.id/",
@@ -1390,7 +1390,7 @@
     <a href="#" class="brand">
       <img src="rmte.svg" alt="RMTE Logo" width="28" height="28">
       <span>RMTE</span>
-      <span class="brand-badge">v0.9.0</span>
+      <span class="brand-badge">v0.9.1</span>
     </a>
     <div class="nav-links">
       <a href="mcp.html" class="nav-link" style="color: var(--accent-purple); font-weight: 600;">
@@ -1408,7 +1408,7 @@
   <main>
     <section class="hero">
       <div class="hero-tag">
-        ✨ v0.9.0 Released • Host HTTPS Polling Fallback &amp; Session Auth Hardening
+        ✨ v0.9.1 Released • Opt-in Remote MCP HTTP, Host Polling &amp; Auth Hardening
       </div>
       <h1>Remote Terminal Relay & Cloud IDE</h1>
       <p>
@@ -2194,6 +2194,21 @@
                   <td>Allow remote command execution via <code>rmte exec</code> and MCP. Commands run in a visible <code>[AI]</code> tab.</td>
                 </tr>
                 <tr>
+                  <td><code>--mcp-http-plaintext</code></td>
+                  <td><code>false</code></td>
+                  <td>Opt-in HTTP MCP endpoint (<code>/mcp-plaintext</code>) for web AI connectors (<strong>plaintext at relay</strong>, default read-only, workspace-jailed; see <a href="mcp.html#mcp-http" style="color: var(--accent-cyan);">MCP HTTP Guide</a>).</td>
+                </tr>
+                <tr>
+                  <td><code>--mcp-http-write</code></td>
+                  <td><code>false</code></td>
+                  <td>Allow file write/mkdir/rename/delete over <code>--mcp-http-plaintext</code> (requires <code>--mcp-http-plaintext</code>).</td>
+                </tr>
+                <tr>
+                  <td><code>--mcp-http-ttl</code></td>
+                  <td><code>4h</code></td>
+                  <td>Token lifetime for <code>--mcp-http-plaintext</code> (e.g. <code>30m</code>, <code>1h</code>; <code>0</code> = session lifetime).</td>
+                </tr>
+                <tr>
                   <td><code>-q</code>, <code>--quiet</code></td>
                   <td><code>false</code></td>
                   <td>Run in the background: print connection info and PID, then return to the shell.</td>
@@ -2314,6 +2329,21 @@
                   <td>Allow remote command execution via <code>rmte exec</code> and MCP on the local host. <em>(Not used in <code>relay</code> mode.)</em></td>
                 </tr>
                 <tr>
+                  <td><code>--mcp-http-plaintext</code></td>
+                  <td><code>false</code></td>
+                  <td>Opt-in plaintext HTTP MCP endpoint for the local host (<code>standalone</code>/<code>hybrid</code>; ignored in <code>relay</code> mode).</td>
+                </tr>
+                <tr>
+                  <td><code>--mcp-http-write</code></td>
+                  <td><code>false</code></td>
+                  <td>Allow workspace file mutations over <code>--mcp-http-plaintext</code> (<code>standalone</code>/<code>hybrid</code>).</td>
+                </tr>
+                <tr>
+                  <td><code>--mcp-http-ttl</code></td>
+                  <td><code>4h</code></td>
+                  <td>Token lifetime for <code>--mcp-http-plaintext</code> (<code>0</code> = session lifetime).</td>
+                </tr>
+                <tr>
                   <td><code>-q</code>, <code>--quiet</code></td>
                   <td><code>false</code></td>
                   <td>Run in the background and print the process PID.</td>
@@ -2326,7 +2356,7 @@
                 <tr>
                   <td><code>--admin-path</code>, <code>--path-admin</code></td>
                   <td><code>/admin</code></td>
-                  <td>HTTP path of the Relay Admin Dashboard. Cannot collide with <code>/p</code> (Web Preview), <code>/favicon.ico</code> or the Web UI.</td>
+                  <td>HTTP path of the Relay Admin Dashboard. Cannot collide with <code>/p</code> (Web Preview), <code>/mcp-plaintext</code>, <code>/favicon.ico</code> or the Web UI.</td>
                 </tr>
                 <tr>
                   <td><code>--max-buffer</code></td>

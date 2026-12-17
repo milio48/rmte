@@ -1,6 +1,6 @@
-# RMTE Full Reference (v0.9.0)
+# RMTE Full Reference (v0.9.1)
 
-RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, headless execution tool, and Model Context Protocol (MCP) gateway using AES-GCM 256-bit End-to-End Encryption (E2EE) (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to `<ws-path>-poll/` E2EE HTTPS long-polling on blocked WebSockets; browser Web UI and `rmte join` use WebSockets).
+RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, headless execution tool, and Model Context Protocol (MCP) gateway using AES-GCM 256-bit End-to-End Encryption (E2EE) on core channels (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to `<ws-path>-poll/` E2EE HTTPS long-polling on blocked WebSockets; browser Web UI and `rmte join` use WebSockets). Two browser/web-native features—Web Preview (`/p/...`) and opt-in Remote MCP HTTP (`/mcp-plaintext`)—terminate TLS at the relay and are therefore plaintext to the relay/CDN.
 
 Default public relay: `wss://my.rmte.biz.id/ws-rmte`
 Website: https://rmte.biz.id
@@ -63,6 +63,9 @@ Connects outbound from the host machine to a relay (defaults to `wss://my.rmte.b
 - `--web-preview`, `--preview`: Enable embedded Web Browser Preview reverse proxy (default `true` on `share`, `false` on `serve`)
 - `--preview-ports`: Fixed comma/range allowlist (e.g. `3000,5173,8000-8010`). When omitted, only ports opened explicitly by viewers are forwarded.
 - `--allow-exec`, `--enable-ai`: Allow remote execution via `rmte exec` and `rmte mcp`
+- `--mcp-http-plaintext`: Enable opt-in plaintext HTTP MCP endpoint (`/mcp-plaintext`, default `false`, default read-only confined to `--dir`; **plaintext at relay**)
+- `--mcp-http-write`: Allow file writes/mkdir/rename/delete over `--mcp-http-plaintext` (requires `--mcp-http-plaintext`)
+- `--mcp-http-ttl`: Token lifetime for `--mcp-http-plaintext` (default `4h`; `0` = session lifetime)
 - `-q`, `--quiet`: Run detached as a background daemon; prints banner, link, and PID
 - `--insecure`, `--skip-tls-verify`: Skip TLS certificate verification (self-signed relays)
 
@@ -77,10 +80,10 @@ Runs the HTTP Web UI + WebSocket relay server (binds `127.0.0.1:8048` unless `--
 - `--ws-path`: WebSocket endpoint (default `/ws-rmte`)
 - `--no-web`: Disable serving the Web UI
 - `--no-cli`: Reject self-declared CLI/TUI clients
-- Host flags (`standalone`/`hybrid`): `--pass`, `--pass-file`, `--id`, `--dir`, `--sandbox`, `--buffer`, `--max-chat`, `--web-preview`, `--preview-ports`, `--allow-exec`, `-q`
+- Host flags (`standalone`/`hybrid`): `--pass`, `--pass-file`, `--id`, `--dir`, `--sandbox`, `--buffer`, `--max-chat`, `--web-preview`, `--preview-ports`, `--allow-exec`, `--mcp-http-plaintext`, `--mcp-http-write`, `--mcp-http-ttl`, `-q`
 - Relay hardening & admin flags:
   - `--admin-pass`, `--password-admin`: Enable Admin Dashboard (rate-limited login)
-  - `--admin-path`, `--path-admin`: Admin Dashboard path (default `/admin`)
+  - `--admin-path`, `--path-admin`: Admin Dashboard path (default `/admin`; cannot collide with `/p`, `/mcp-plaintext`, `/favicon.ico`, or Web UI)
   - `--max-buffer`: Max host buffer in MB and WebSocket frame ceiling (`0` = default 256 MB)
   - `--max-sessions`: Concurrent session cap (`100`, `0` = unlimited)
   - `--max-viewers`: Viewer connection cap per session (`50`, `0` = unlimited)
@@ -227,11 +230,21 @@ Cursor / Antigravity / generic CLI args config:
 11. `rmte_reset_ai_tab`: Close and reset the shared `[AI]` tab on host.
     - No arguments.
 
+## 6B. Remote MCP HTTP (`/mcp-plaintext`, Opt-In, Plaintext at Relay)
+
+For cloud AI web connectors (Gemini Web, Claude Web) that cannot spawn a local stdio `rmte mcp` binary, hosts may opt in with `--mcp-http-plaintext` (default **OFF**):
+
+- **Endpoints**:
+  - **Per-Session Bearer (recommended)**: `POST /mcp-plaintext/<mcp_id>` with `Authorization: Bearer <token>` (or path fallback `/<mcp_id>/<token>`). Same tool schemas as stdio `rmte mcp` filtered by host flags; keeps the 256-bit token out of AI chat history.
+  - **Static 1-URL Multi-Session**: `POST /mcp-plaintext` (`initialize`, `ping`, `tools/list` served by relay; `tools/call` injects required `mcp_token` = `rmte_mcp_<mcp_id>.<token>` and routes to the target host). Use short `--mcp-http-ttl` (e.g. `30m`–`1h`).
+- **Guardrails & Isolation**: Default read-only (`rmte_get_info`, `rmte_list_files`, `rmte_read_file`); `--mcp-http-write` adds `rmte_write_file`, `rmte_mkdir`, `rmte_rename_file` (refuses overwrite), `rmte_delete_file` (blocks workspace root); `--allow-exec` adds `rmte_exec`, `rmte_reset_ai_tab`. `rmte_upload_file` and `rmte_download_file` are excluded. Always enforces workspace path jail (`--dir`, blocking symlinks and internal `rmte-*` files), 1 MB request / 4 MB response limits, dedicated `mcpAuthLimiter` 429 rate limiting, CORS restricted to `checkWSOrigin`, and works over both WebSocket and HTTPS long-polling host transports. Web IDE `#share-modal` retrieves active URLs/tokens via sealed `get_mcp_http_info`.
+
 ---
 
 ## 7. Security Model & FAQ
 
-- **Encryption & Trust Boundary**: Keys derive from session password via PBKDF2-HMAC-SHA256 (600,000 iterations, salt `"rmte-kdf-v1:" + lower(session_id)`) + HKDF into `enc`, `auth`, and `preview` subkeys. Terminal binary frames, Tab 255 file frames, and sealed JSON control envelopes (with per-sender sequence numbers and host epoch) use AES-256-GCM across both WebSocket and HTTPS long-polling transports (polling holds only a transient in-memory ciphertext mailbox deleted upon ACK or idle expiry: 90s for viewers [1024 frames / 32 MB backlog], 60s for hosts [4096 frames / 64 MB backlog]; Web Preview is disabled when a host uses polling). However, the relay serves the Web UI (`app.js`) and proxies unencrypted Web Preview HTTP traffic (`/p/...`), so run a self-hosted relay for sensitive browser sessions or use CLI/MCP clients (`join`, `exec`, `mcp`).
+- **Encryption & Trust Boundary**: Keys derive from session password via PBKDF2-HMAC-SHA256 (600,000 iterations, salt `"rmte-kdf-v1:" + lower(session_id)`) + HKDF into `enc`, `auth`, and `preview` subkeys. Terminal binary frames, Tab 255 file frames, and sealed JSON control envelopes (with per-sender sequence numbers and host epoch) use AES-256-GCM across both WebSocket and HTTPS long-polling transports (polling holds only a transient in-memory ciphertext mailbox deleted upon ACK or idle expiry: 90s for viewers [1024 frames / 32 MB backlog], 60s for hosts [4096 frames / 64 MB backlog]; Web Preview is disabled when a host uses polling). However, the relay serves the Web UI (`app.js`), proxies unencrypted Web Preview HTTP traffic (`/p/...`), and sees JSON-RPC on opt-in `/mcp-plaintext` (isolated from the main E2EE keys/streams)—so never enable `--mcp-http-plaintext` or sensitive previews on untrusted community relays.
+- **Session Auth & MCP Rate Limiting**: Viewer/host session auth uses 3-layer throttling (`auth_ratelimit.go`: 5 free failures per `(IP, session_id)` exponential backoff up to 15m, 30/min per-IP, 60/min global) with unified viewer rejection `"invalid session or password"`; `/mcp-plaintext` token probes use an isolated `mcpAuthLimiter` instance so MCP sprays cannot exhaust E2EE session auth quota.
 - **Relay DoS & Burst Resilience**: Pre-auth WS frames capped at 64 KB; post-auth frames capped at `2 * max-buffer + 1` MB (`--max-buffer=0` means 256 MB). Host coalesces terminal output bursts (`16ms` / `32KB`) prior to E2EE encryption; WebSocket relay connections maintain a non-blocking `1024`-frame write queue with a 15-second write deadline, while HTTPS polling connections use bounded non-blocking in-memory mailboxes (`1024` frames / `32 MB` viewer backlog, `4096` frames / `64 MB` host backlog, permitting single frames up to `relayFrameReadLimit()` on light mailboxes).
 - **`--sandbox` Scope**: `--sandbox` restricts File Explorer, file transfers, and MCP file tools (`--dir` canonical + symlink-checked), NOT shell commands run inside `rmte exec` or interactive terminal tabs. Use Docker/VMs for full OS process isolation.
 - **Same session ID behavior**: Relay rejects a second distinct host process (`HostInstanceID`) using an active session ID, while permitting the same host or a restarted host with matching credentials to reconnect during the 120-second grace period; local per-session lock prevents duplicate daemon starts with the same ID and binary path.
