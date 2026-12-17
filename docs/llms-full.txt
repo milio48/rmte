@@ -117,7 +117,7 @@ Runs a stdio JSON-RPC 2.0 MCP server with automatic WebSocket → HTTPS long-pol
 - `--server-relay`, `--server`: Relay WebSocket URL
 - `--id`: Required session ID
 - `--pass`, `--password`, `--pass-file`: Session password
-- `--name`: Bot presence name (default `Claude-MCP`)
+- `--name`: Bot presence name (default `rmte-mcp`)
 - `--insecure`: Skip TLS verification
 
 ### `rmte stop` & `rmte update`

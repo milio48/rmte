@@ -4,6 +4,9 @@
 
 Non-breaking opt-in Remote MCP HTTP and trust boundary documentation release. Protocol version remains `0.8`; existing hosts, relays, Web UI sessions, and CLI clients stay compatible.
 
+### CLI & Transport
+- Changed the default `rmte mcp --name` bot presence label from `Claude-MCP` to `rmte-mcp` (display/audit label only; no protocol changes, and `--name` still overrides it).
+
 ### Remote MCP HTTP (`/mcp-plaintext`)
 - Added opt-in Streamable HTTP MCP endpoint directly on the single RMTE relay without OAuth or external tunnels (`rmte/mcp_http.go`), supporting both a **single static URL** (`POST /mcp-plaintext` routing multi-session `tools/call` via composite `mcp_token` argument `rmte_mcp_<id>.<token>`) and per-session `/mcp-plaintext/<mcp_id>` with `Authorization: Bearer <token>`.
 - Disabled by default (`--mcp-http-plaintext`); host generates a 64-bit `mcp_id` and 256-bit `mcp_token`, registering only `sha256(mcp_token)` with the relay.

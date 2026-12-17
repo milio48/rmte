@@ -357,9 +357,9 @@ func TestApplyPresenceTransitionWithBot(t *testing.T) {
 	}
 
 	// 2. AI Bot connects
-	tabs, bots, _, _, _ = applyPresenceTransitionWithBot(pMap, "unfocus", "v-bot", "Claude-MCP", lobbyTabID, true)
-	if len(bots) != 1 || bots[0] != "Claude-MCP" {
-		t.Fatalf("expected Claude-MCP in bots list, got: %v", bots)
+	tabs, bots, _, _, _ = applyPresenceTransitionWithBot(pMap, "unfocus", "v-bot", "rmte-mcp", lobbyTabID, true)
+	if len(bots) != 1 || bots[0] != "rmte-mcp" {
+		t.Fatalf("expected rmte-mcp in bots list, got: %v", bots)
 	}
 	if len(tabs["255"]) != 2 {
 		t.Fatalf("expected 2 users in lobby, got: %v", tabs["255"])
@@ -367,22 +367,22 @@ func TestApplyPresenceTransitionWithBot(t *testing.T) {
 
 	// 3. Alice focuses Tab 0 (regular)
 	tabs, bots, _, _, _ = applyPresenceTransitionWithBot(pMap, "set_focus", "v-alice", "Alice", 0, false)
-	if len(bots) != 1 || bots[0] != "Claude-MCP" {
-		t.Fatalf("expected Claude-MCP still in bots list, got: %v", bots)
+	if len(bots) != 1 || bots[0] != "rmte-mcp" {
+		t.Fatalf("expected rmte-mcp still in bots list, got: %v", bots)
 	}
 	if len(tabs["0"]) != 1 || tabs["0"][0] != "Alice" {
 		t.Fatalf("expected Alice on Tab 0, got: %v", tabs["0"])
 	}
 
 	// 4. Bot unfocus with is_bot omitted (should retain bot status from prev)
-	tabs, bots, _, _, _ = applyPresenceTransitionWithBot(pMap, "unfocus", "v-bot", "Claude-MCP", lobbyTabID, false)
-	if len(bots) != 1 || bots[0] != "Claude-MCP" {
-		t.Fatalf("expected Claude-MCP still in bots list after unfocus, got: %v", bots)
+	tabs, bots, _, _, _ = applyPresenceTransitionWithBot(pMap, "unfocus", "v-bot", "rmte-mcp", lobbyTabID, false)
+	if len(bots) != 1 || bots[0] != "rmte-mcp" {
+		t.Fatalf("expected rmte-mcp still in bots list after unfocus, got: %v", bots)
 	}
 
 	// 5. Bot disconnects
 	tabs, bots, evt, user, shouldLog := applyPresenceTransitionWithBot(pMap, "viewer_disconnected", "v-bot", "", 0, false)
-	if !shouldLog || evt != "DISCONNECT" || user != "Claude-MCP" {
+	if !shouldLog || evt != "DISCONNECT" || user != "rmte-mcp" {
 		t.Fatalf("expected disconnect event for bot, got evt=%q, user=%q", evt, user)
 	}
 	if len(bots) != 0 {

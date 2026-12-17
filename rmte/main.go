@@ -790,7 +790,7 @@ func cmdMCP() {
 	pass := fs.String("pass", "", "Session password for E2EE")
 	password := fs.String("password", "", "Alias for --pass")
 	passFile := fs.String("pass-file", "", "Path to file containing session password")
-	name := fs.String("name", "Claude-MCP", "Client name")
+	name := fs.String("name", "rmte-mcp", "Client name")
 	insecure := fs.Bool("insecure", false, "Skip TLS certificate verification")
 	skipTLS := fs.Bool("skip-tls-verify", false, "Alias for --insecure")
 
@@ -950,7 +950,7 @@ Usage:
              [--max-buffer=0] [--max-sessions=100] [--max-viewers=50] [--max-chat=50]
   rmte join  [--server-relay="%s"] --id="..." --pass="secret" [--name="name"]
   rmte exec  [--server-relay="%s"] --id="..." --pass="secret" [--timeout=60] [--bg] -- <command>
-  rmte mcp   [--server-relay="%s"] --id="..." --pass="secret" [--name="Claude-MCP"]
+  rmte mcp   [--server-relay="%s"] --id="..." --pass="secret" [--name="rmte-mcp"]
   rmte stop  <session_id | pid>
   rmte update [--check] [--force] [--restart]
   rmte help | version
