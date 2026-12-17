@@ -1,4 +1,4 @@
-# RMTE Full Reference (v0.9.1)
+# RMTE Full Reference (v0.9.2)
 
 RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, headless execution tool, and Model Context Protocol (MCP) gateway using AES-GCM 256-bit End-to-End Encryption (E2EE) on core channels (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to `<ws-path>-poll/` E2EE HTTPS long-polling on blocked WebSockets; browser Web UI and `rmte join` use WebSockets). Two browser/web-native features—Web Preview (`/p/...`) and opt-in Remote MCP HTTP (`/mcp-plaintext`)—terminate TLS at the relay and are therefore plaintext to the relay/CDN.
 
@@ -11,8 +11,8 @@ Repository: https://github.com/milio48/rmte
 ## 1. Installation
 
 ### npm (Node.js 18+)
-- Global install: `npm install -g rmte` (downloads the matching pre-built binary from GitHub Releases and verifies SHA-256 against `checksums.txt`)
-- Ephemeral run: `npx rmte`
+- Global install: `npm install -g @milio48/rmte` (downloads the matching pre-built binary from GitHub Releases and verifies SHA-256 against `checksums.txt`)
+- Ephemeral run: `npx @milio48/rmte`
 
 ### Linux & macOS
 - Download to current directory: `curl -sSf https://rmte.biz.id/install.sh | sh`

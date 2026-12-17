@@ -1,4 +1,4 @@
-# RMTE (v0.9.1)
+# RMTE (v0.9.2)
 
 > Zero-config, real-time remote terminal sharing, lightweight Web IDE, and AI MCP gateway written in Go with AES-GCM 256-bit End-to-End Encryption (E2EE) on core channels (`rmte share`, `rmte exec`, and `rmte mcp` automatically fall back to E2EE HTTPS long-polling when proxies block WebSockets; opt-in Remote MCP HTTP `/mcp-plaintext` and Web Preview `/p/...` are plaintext at the relay).
 
@@ -8,7 +8,7 @@ RMTE connects a host machine to browsers, CLI TUI clients, headless automation (
 
 ## Install
 
-- npm (Node.js 18+): `npm install -g rmte` (or `npx rmte`; downloads matching GitHub Release binary and verifies SHA-256 against `checksums.txt`)
+- npm (Node.js 18+): `npm install -g @milio48/rmte` (or `npx @milio48/rmte`; downloads matching GitHub Release binary and verifies SHA-256 against `checksums.txt`)
 - Linux / macOS: `curl -sSf https://rmte.biz.id/install.sh | sh -s install` (or `| sh -s run` for ephemeral run)
 - Windows (PowerShell): `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) install`
 - Releases: https://github.com/milio48/rmte/releases

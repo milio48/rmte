@@ -1,4 +1,4 @@
-# RMTE — Remote Terminal Relay & Cloud IDE (v0.9.1)
+# RMTE — Remote Terminal Relay & Cloud IDE (v0.9.2)
 
 > **☁️ Free Official Relay (`my.rmte.biz.id`)** included out of the box · **🏠 100% Self-Hostable** single Go binary
 
@@ -36,8 +36,8 @@ curl -sSf https://rmte.biz.id/install.sh | sh -s run -q
 
 ### Install Globally or Download to Current Directory
 ```bash
-# Install globally via npm (Node.js 18+; or run once via `npx rmte`)
-npm install -g rmte
+# Install globally via npm (Node.js 18+; or run once via `npx @milio48/rmte`)
+npm install -g @milio48/rmte
 
 # Download binary to the current directory (Linux / macOS)
 curl -sSf https://rmte.biz.id/install.sh | sh -s download
@@ -227,13 +227,13 @@ irm https://rmte.biz.id/install.ps1 | iex
 Install globally or run directly with `npx` (downloads the official pre-built binary for your OS/arch and verifies its SHA-256 checksum against `checksums.txt`):
 ```bash
 # Install globally
-npm install -g rmte
+npm install -g @milio48/rmte
 
 # Update a global npm installation
-npm update -g rmte
+npm update -g @milio48/rmte
 
 # Or run directly without global install
-npx rmte
+npx @milio48/rmte
 ```
 Direct binary installs (via `install.sh`, `install.ps1`, or GitHub Releases) update in place with `./rmte update`.
 
@@ -267,7 +267,7 @@ RMTE is designed with zero frontend dependencies. All web assets in `rmte/ui/` (
 3. **Build Binary with Custom Version (`-ldflags`):**
    ```bash
    cd rmte/rmte
-   go build -ldflags "-s -w -X main.appVersion=0.9.1" -o rmte
+   go build -ldflags "-s -w -X main.appVersion=0.9.2" -o rmte
    ```
 
 </details>
@@ -303,7 +303,7 @@ Run `./rmte` (see [Instant Use Case](#-instant-use-case-free-official-relay-myrm
 # Stop a detached session by Session ID or PID:
 ./rmte stop mysession
 
-# Direct binaries: check or upgrade and restart a running daemon seamlessly (npm users run `npm update -g rmte`):
+# Direct binaries: check or upgrade and restart a running daemon seamlessly (npm users run `npm update -g @milio48/rmte`):
 ./rmte update --check
 ./rmte update --restart
 ```
@@ -315,7 +315,7 @@ Self-host with `rmte serve` (`standalone`, `hybrid`, or `relay`) when you want f
 ```
 Output:
 ```
-RMTE v0.9.1 — Mode: standalone
+RMTE v0.9.2 — Mode: standalone
 ────────────────────────────────────────────────
 Bind:             127.0.0.1:8048
 Rmte Port:        8048
@@ -634,7 +634,7 @@ Starts a stdio JSON-RPC 2.0 Model Context Protocol server so AI agents (Claude D
 | `--insecure`, `--skip-tls-verify` | `false` | Skip TLS certificate verification (self-signed relays). |
 
 ### `rmte stop` & `rmte update`
-Stops background sessions started with `-q`, and updates direct binary installations in place from official GitHub releases (`rmte upgrade` is an alias). If `rmte` was installed via npm (`node_modules/rmte`), `rmte update` leaves the binary untouched and prints `npm update -g rmte`.
+Stops background sessions started with `-q`, and updates direct binary installations in place from official GitHub releases (`rmte upgrade` is an alias). If `rmte` was installed via npm (`node_modules/@milio48/rmte` or `node_modules/rmte`), `rmte update` leaves the binary untouched and prints `npm update -g @milio48/rmte`.
 
 | Command / Flag | Usage / Target | Description |
 | :--- | :--- | :--- |

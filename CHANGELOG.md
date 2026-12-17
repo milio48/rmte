@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.9.2
+
+Security hardening and scoped npm distribution release. Protocol version remains `0.8`; existing hosts, relays, Web UI sessions, and CLI clients stay compatible.
+
+### Security & Host Hardening
+- **Relay `session_id` verification:** Both WebSocket (`dialAndAuthHostWS`) and HTTPS long-polling (`connectHostPollClient`) host auth handlers now verify that `normalizeSessionID(authResp.SessionID)` matches the host's requested `sessionID` before proceeding, treating mismatches as terminal (`mismatched session_id` in `isTerminalHostReconnectError`) without polling fallback.
+- **Session file constructor validation:** `openEventLogInDirs` (`rmte/host.go`), `safeMetaFilename` / `metaFilename` / `saveSessionMeta` / `loadSessionMeta` / `removeSessionMeta` (`rmte/meta.go`), and `writeSessionPidFiles` / `removeSessionPidFiles` (`rmte/daemon.go`) now validate normalized session IDs via `validateSessionID`, preventing malformed or traversal values from constructing `.log`, `.meta`, or `.pid` file paths.
+- **Audit log directory & permission hardening:** `eventLogCandidateDirsFor` (`rmte/host.go`) no longer falls back to the shared `os.TempDir()` root (using only portable exe dir when non-npm, then `os.UserCacheDir()/rmte/logs`), and `openEventLogInDirs` calls `f.Chmod(0600)` so pre-existing `0644` logs are tightened on open.
+
+### Packaging & CLI (`@milio48/rmte`)
+- Renamed the npm wrapper package from `rmte` to **`@milio48/rmte`** (`npm install -g @milio48/rmte` / `npx @milio48/rmte`, exposing the `rmte` CLI binary) to satisfy npm registry naming rules; the unscoped `v0.9.1` npm publish did not succeed (`E403`).
+- Updated `isNpmInstallPath` and `cmdUpdate` (`rmte/update.go`) to detect both `node_modules/@milio48/rmte/...` and `node_modules/rmte/...` and instruct `npm update -g @milio48/rmte`.
+
 ## v0.9.1
 
 Non-breaking opt-in Remote MCP HTTP and trust boundary documentation release. Protocol version remains `0.8`; existing hosts, relays, Web UI sessions, and CLI clients stay compatible.

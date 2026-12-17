@@ -1,6 +1,6 @@
 {
-  "name": "rmte",
-  "version": "0.9.1",
+  "name": "@milio48/rmte",
+  "version": "0.9.2",
   "description": "Zero-config, E2EE remote terminal sharing, lightweight Web IDE, and AI MCP gateway",
   "license": "MIT",
   "repository": {

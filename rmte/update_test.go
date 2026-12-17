@@ -192,6 +192,24 @@ func TestIsNpmInstallPath(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "unix scoped vendor path",
+			path: "/usr/local/lib/node_modules/@milio48/rmte/vendor/rmte",
+			sep:  '/',
+			want: true,
+		},
+		{
+			name: "unix wrong scope in node_modules",
+			path: "/usr/local/lib/node_modules/@other/rmte/bin/rmte",
+			sep:  '/',
+			want: false,
+		},
+		{
+			name: "unix scoped package dir without inner binary",
+			path: "/usr/local/lib/node_modules/@milio48/rmte/",
+			sep:  '/',
+			want: false,
+		},
+		{
 			name: "unix local bin",
 			path: "/home/x/.local/bin/rmte",
 			sep:  '/',
@@ -217,8 +235,15 @@ func TestIsNpmInstallPath(t *testing.T) {
 			want:            true,
 		},
 		{
+			name:            "windows scoped npm vendor path",
+			path:            `C:\Users\x\AppData\Roaming\npm\node_modules\@milio48\rmte\vendor\rmte.exe`,
+			sep:             '\\',
+			caseInsensitive: true,
+			want:            true,
+		},
+		{
 			name:            "windows uppercase segments",
-			path:            `C:\Users\x\AppData\Roaming\npm\NODE_MODULES\RMTE\vendor\rmte.exe`,
+			path:            `C:\Users\x\AppData\Roaming\npm\NODE_MODULES\@MILIO48\RMTE\vendor\rmte.exe`,
 			sep:             '\\',
 			caseInsensitive: true,
 			want:            true,
@@ -252,6 +277,11 @@ func TestIsNpmInstallPath(t *testing.T) {
 		path string
 		want bool
 	}{
+		{
+			name: "current os node_modules/@milio48/rmte/vendor",
+			path: filepath.Join(root, "node_modules", "@milio48", "rmte", "vendor", "rmte"),
+			want: true,
+		},
 		{
 			name: "current os node_modules/rmte/vendor",
 			path: filepath.Join(root, "node_modules", "rmte", "vendor", "rmte"),

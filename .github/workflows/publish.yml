@@ -154,8 +154,8 @@ jobs:
   # Publishes the npm wrapper (`npm/`) after the GitHub Release and checksums.txt are live.
   # First publish uses granular `NPM_TOKEN` (must enable "Bypass two-factor authentication").
   # Trusted Publisher configs expire after 2 days if unused, so configure OIDC on npmjs.com
-  # right before the next release tag (allowing direct `npm publish`), add `id-token: write`,
-  # drop NODE_AUTH_TOKEN completely (provenance is automatic on public repos), then revoke the token.
+  # for `@milio48/rmte` right before the next release tag (allowing direct `npm publish`),
+  # add `id-token: write`, drop NODE_AUTH_TOKEN completely (provenance is automatic on public repos), then revoke the token.
   npm:
     name: Publish to npm
     needs: release

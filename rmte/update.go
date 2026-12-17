@@ -83,7 +83,7 @@ func cmdUpdate() {
 
 	if isNpmInstallPath(exePath) {
 		fmt.Println("rmte was installed via npm. Update with:")
-		fmt.Println("  npm update -g rmte")
+		fmt.Println("  npm update -g @milio48/rmte")
 		return
 	}
 
@@ -212,18 +212,21 @@ func hasNpmPackagePathSegments(exePath string, sep rune, caseInsensitive bool) b
 	if exePath == "" {
 		return false
 	}
+	eqSeg := func(a, b string) bool {
+		if caseInsensitive {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
 	parts := strings.Split(exePath, string(sep))
-	for i := 0; i+2 < len(parts); i++ {
-		if parts[i+2] == "" {
+	for i := 0; i < len(parts); i++ {
+		if !eqSeg(parts[i], "node_modules") {
 			continue
 		}
-		matchNM := parts[i] == "node_modules"
-		matchPkg := parts[i+1] == "rmte"
-		if caseInsensitive {
-			matchNM = strings.EqualFold(parts[i], "node_modules")
-			matchPkg = strings.EqualFold(parts[i+1], "rmte")
+		if i+3 < len(parts) && eqSeg(parts[i+1], "@milio48") && eqSeg(parts[i+2], "rmte") && parts[i+3] != "" {
+			return true
 		}
-		if matchNM && matchPkg {
+		if i+2 < len(parts) && eqSeg(parts[i+1], "rmte") && parts[i+2] != "" {
 			return true
 		}
 	}
