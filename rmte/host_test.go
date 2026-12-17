@@ -940,3 +940,91 @@ func TestByteCoalescerOversizedPushAndClose(t *testing.T) {
 		})
 	}
 }
+
+func TestEventLogCandidateDirs(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "cache")
+	tempDir := filepath.Join(root, "tmp")
+
+	// Portable binary keeps its own directory first.
+	portableExe := filepath.Join(root, "portable", "rmte")
+	gotPortable := eventLogCandidateDirsFor(portableExe, portableExe, cacheDir, tempDir)
+	wantPortable := []string{
+		filepath.Join(root, "portable"),
+		filepath.Join(cacheDir, "rmte", "logs"),
+		tempDir,
+	}
+	if len(gotPortable) != len(wantPortable) {
+		t.Fatalf("portable candidates = %v; want %v", gotPortable, wantPortable)
+	}
+	for i := range wantPortable {
+		if gotPortable[i] != wantPortable[i] {
+			t.Errorf("portable[%d] = %q; want %q", i, gotPortable[i], wantPortable[i])
+		}
+	}
+
+	// Direct npm install path skips node_modules/rmte/...
+	npmExe := filepath.Join(root, "node_modules", "rmte", "vendor", "rmte")
+	gotNpm := eventLogCandidateDirsFor(npmExe, npmExe, cacheDir, tempDir)
+	wantNpm := []string{
+		filepath.Join(cacheDir, "rmte", "logs"),
+		tempDir,
+	}
+	if len(gotNpm) != len(wantNpm) {
+		t.Fatalf("npm candidates = %v; want %v", gotNpm, wantNpm)
+	}
+	for i := range wantNpm {
+		if gotNpm[i] != wantNpm[i] {
+			t.Errorf("npm[%d] = %q; want %q", i, gotNpm[i], wantNpm[i])
+		}
+	}
+
+	// Symlink pointing into node_modules/rmte/... also skips executable dir.
+	symlinkExe := filepath.Join(root, "bin", "rmte")
+	gotSymlink := eventLogCandidateDirsFor(symlinkExe, npmExe, cacheDir, tempDir)
+	if len(gotSymlink) != len(wantNpm) {
+		t.Fatalf("symlinked npm candidates = %v; want %v", gotSymlink, wantNpm)
+	}
+	for i := range wantNpm {
+		if gotSymlink[i] != wantNpm[i] {
+			t.Errorf("symlink[%d] = %q; want %q", i, gotSymlink[i], wantNpm[i])
+		}
+	}
+}
+
+func TestOpenEventLogInDirsFallbackAndPerms(t *testing.T) {
+	root := t.TempDir()
+	blockerFile := filepath.Join(root, "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	fallbackDir := filepath.Join(root, "cache", "rmte", "logs")
+
+	f, logPath, err := openEventLogInDirs("sess123", []string{blockerFile, fallbackDir})
+	if err != nil {
+		t.Fatalf("openEventLogInDirs failed: %v", err)
+	}
+	defer f.Close()
+
+	wantPath := filepath.Join(fallbackDir, "rmte-sess123.log")
+	if logPath != wantPath {
+		t.Errorf("logPath = %q; want %q", logPath, wantPath)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatalf("stat %q: %v", logPath, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Errorf("log file perm = %#o; want 0600", perm)
+		}
+	}
+
+	// All failing dirs must return an error without panicking.
+	if f2, _, err2 := openEventLogInDirs("sess999", []string{blockerFile}); err2 == nil {
+		if f2 != nil {
+			f2.Close()
+		}
+		t.Fatalf("expected error when all candidate dirs fail")
+	}
+}

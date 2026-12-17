@@ -254,21 +254,86 @@ func setHostOptions(opts HostOptions) {
 	currentHostOptionsMu.Unlock()
 }
 
-func initEventLog(sessionID string) {
-	exePath, err := os.Executable()
-	var dir string
-	if err == nil {
-		dir = filepath.Dir(exePath)
-	} else {
-		dir = "."
+func eventLogCandidateDirsFor(exePath, resolvedExe, cacheDir, tempDir string) []string {
+	var dirs []string
+	seen := make(map[string]struct{})
+	appendUnique := func(dir string) {
+		if dir == "" {
+			return
+		}
+		if _, ok := seen[dir]; ok {
+			return
+		}
+		seen[dir] = struct{}{}
+		dirs = append(dirs, dir)
 	}
-	logPath := filepath.Join(dir, fmt.Sprintf("rmte-%s.log", sessionID))
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+
+	if exePath != "" {
+		if !isNpmInstallPath(exePath) && (resolvedExe == "" || !isNpmInstallPath(resolvedExe)) {
+			appendUnique(filepath.Dir(exePath))
+		}
+	}
+	if cacheDir != "" {
+		appendUnique(filepath.Join(cacheDir, "rmte", "logs"))
+	}
+	if tempDir != "" {
+		appendUnique(tempDir)
+	}
+	return dirs
+}
+
+func eventLogCandidateDirs() []string {
+	exePath, err := os.Executable()
 	if err != nil {
-		log.Printf("[EventLog] Failed to open %s: %v", logPath, err)
+		exePath = ""
+	}
+	resolvedExe := ""
+	if exePath != "" {
+		if r, err := filepath.EvalSymlinks(exePath); err == nil {
+			resolvedExe = r
+		}
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		cacheDir = ""
+	}
+	return eventLogCandidateDirsFor(exePath, resolvedExe, cacheDir, os.TempDir())
+}
+
+func openEventLogInDirs(sessionID string, dirs []string) (*os.File, string, error) {
+	fileName := fmt.Sprintf("rmte-%s.log", sessionID)
+	var lastErr error
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			lastErr = err
+			continue
+		}
+		logPath := filepath.Join(dir, fileName)
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return f, logPath, nil
+	}
+	if lastErr == nil {
+		lastErr = os.ErrNotExist
+	}
+	return nil, "", lastErr
+}
+
+func initEventLog(sessionID string) {
+	f, logPath, err := openEventLogInDirs(sessionID, eventLogCandidateDirs())
+	if err != nil {
+		log.Printf("[EventLog] Failed to open rmte-%s.log: %v", sessionID, err)
 		return
 	}
+	eventLogMu.Lock()
+	if eventLogFile != nil {
+		_ = eventLogFile.Close()
+	}
 	eventLogFile = f
+	eventLogMu.Unlock()
 	log.Printf("[EventLog] Logging events to %s", logPath)
 }
 

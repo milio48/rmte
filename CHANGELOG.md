@@ -8,6 +8,7 @@ Non-breaking opt-in Remote MCP HTTP and trust boundary documentation release. Pr
 - Changed the default `rmte mcp --name` bot presence label from `Claude-MCP` to `rmte-mcp` (display/audit label only; no protocol changes, and `--name` still overrides it).
 - Added official npm distribution (`npm install -g rmte` / `npx rmte` via `npm/` zero-dependency wrapper) that downloads the matching GitHub Release binary, enforces SHA-256 verification against `checksums.txt`, and publishes automatically on `v*` release tags.
 - `rmte update` / `rmte upgrade` now detects npm installations (`node_modules/rmte/...` via OS path separators) and prints `npm update -g rmte` cleanly with exit code `0` instead of replacing the binary in place.
+- Host audit log `initEventLog` (`rmte/host.go`) now skips `node_modules/rmte/...` directories, falls back cleanly through `os.UserCacheDir()/rmte/logs` and `os.TempDir()` when the executable directory is read-only, and restricts created log file permissions to `0600`.
 
 ### Remote MCP HTTP (`/mcp-plaintext`)
 - Added opt-in Streamable HTTP MCP endpoint directly on the single RMTE relay without OAuth or external tunnels (`rmte/mcp_http.go`), supporting both a **single static URL** (`POST /mcp-plaintext` routing multi-session `tools/call` via composite `mcp_token` argument `rmte_mcp_<id>.<token>`) and per-session `/mcp-plaintext/<mcp_id>` with `Authorization: Bearer <token>`.
