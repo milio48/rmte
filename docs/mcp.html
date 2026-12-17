@@ -309,6 +309,50 @@
       border: 1px solid rgba(57, 197, 207, 0.3);
     }
 
+    .badge-orange {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(248, 129, 73, 0.15);
+      color: #f0883e;
+      border: 1px solid rgba(248, 129, 73, 0.35);
+    }
+
+    .warn-banner {
+      background: rgba(248, 129, 73, 0.08);
+      border: 1px solid rgba(248, 129, 73, 0.35);
+      border-radius: 8px;
+      padding: 14px 16px;
+      font-size: 0.85rem;
+      color: var(--text);
+      line-height: 1.55;
+      margin: 14px 0 18px;
+    }
+
+    .trust-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 18px;
+      font-size: 0.82rem;
+    }
+
+    .trust-table th, .trust-table td {
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      text-align: left;
+    }
+
+    .trust-table th {
+      background: #12161f;
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .trust-table td {
+      color: var(--text-muted);
+    }
+
     .badge-green {
       font-size: 0.75rem;
       font-weight: 600;
@@ -650,6 +694,9 @@
         </a>
         <a href="#tools" class="btn-secondary">
           🛠️ Browse 11 MCP Tools
+        </a>
+        <a href="#mcp-http" class="btn-secondary">
+          Remote MCP HTTP (Web AI)
         </a>
         <a href="#headless" class="btn-secondary">
           💻 Headless CLI Exec
@@ -1063,6 +1110,98 @@ RMTE_PASS="supersecret123" claude mcp add rmte -- rmte mcp --id="myserver"</code
       </div>
     </section>
 
+    <!-- 3B. Opt-In Remote MCP HTTP (Web AI Connectors) & Zero-Knowledge Evolution -->
+    <section class="card" id="mcp-http">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Remote MCP HTTP (<code>/mcp-plaintext</code>) &amp; Trust Boundaries</h2>
+          <p style="font-size:0.85rem; color:var(--text-muted); margin-top:4px;">
+            Optional HTTP JSON-RPC endpoint for cloud AI web connectors (Gemini Web, Claude Web) that cannot run a local stdio binary.
+          </p>
+        </div>
+        <span class="badge-orange">Opt-In · Plaintext at Relay</span>
+      </div>
+
+      <div class="warn-banner">
+        <strong>Why RMTE's relay is no longer strictly zero-knowledge for every feature:</strong>
+        RMTE's relay originally started as strictly zero-knowledge—terminal I/O, Tab 255 files, and stdio <code>rmte mcp</code> remain end-to-end encrypted with keys the relay never sees.
+        However, two convenience features break strict zero-knowledge on their specific channels:
+        <strong>Web Preview</strong> (<code>/p/&lt;session&gt;/&lt;port&gt;/</code>) and opt-in <strong>Remote MCP HTTP</strong> (<code>/mcp-plaintext</code>).
+        Because web browsers and cloud AI connectors send standard HTTPS requests directly to the relay, TLS terminates at the relay (and any CDN/reverse proxy in front of it).
+        The endpoint path is intentionally named <code>/mcp-plaintext</code> as a permanent warning.
+      </div>
+
+      <table class="trust-table">
+        <thead>
+          <tr>
+            <th>Channel / Transport</th>
+            <th>Host</th>
+            <th>Client / AI</th>
+            <th>Relay Operator</th>
+            <th>CDN / Proxy</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Terminal, Tab 255 files, <code>rmte join</code>, <code>rmte exec</code>, stdio <code>rmte mcp</code></td>
+            <td>Plaintext</td>
+            <td>Plaintext</td>
+            <td>Ciphertext only</td>
+            <td>Ciphertext only</td>
+          </tr>
+          <tr>
+            <td><strong>Web Preview (<code>/p/&lt;session&gt;/&lt;port&gt;/</code>)</strong></td>
+            <td>Plaintext</td>
+            <td>Plaintext</td>
+            <td><strong>Plaintext</strong></td>
+            <td><strong>Plaintext</strong> (if proxied)</td>
+          </tr>
+          <tr>
+            <td><strong>Remote MCP HTTP (<code>/mcp-plaintext</code>, opt-in)</strong></td>
+            <td>Plaintext</td>
+            <td>Plaintext</td>
+            <td><strong>Plaintext</strong></td>
+            <td><strong>Plaintext</strong> (if proxied)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3 style="font-size:0.95rem; font-weight:700; color:var(--text); margin-top:16px; margin-bottom:6px;">
+        Host Opt-In Flags (Default OFF · Read-Only Default)
+      </h3>
+      <p style="font-size:0.83rem; color:var(--text-muted); margin-bottom:10px;">
+        The endpoint is disabled unless the host explicitly passes <code>--mcp-http-plaintext</code>.
+        By default, only 3 read-only tools are exposed (<code>rmte_get_info</code>, <code>rmte_list_files</code>, <code>rmte_read_file</code>), strictly path-jailed to <code>--dir</code>.
+        Add <code>--mcp-http-write</code> for file edits (<code>rmte_write_file</code>, <code>rmte_mkdir</code>, <code>rmte_rename_file</code>, <code>rmte_delete_file</code>), and <code>--allow-exec</code> for <code>rmte_exec</code> / <code>rmte_reset_ai_tab</code>.
+        <code>rmte_upload_file</code> and <code>rmte_download_file</code> are always excluded on HTTP.
+      </p>
+      <div class="snippet-container">
+        <div class="snippet-header">
+          <span>HOST STARTUP (OPT-IN)</span>
+          <button class="copy-btn" onclick="copySnippet('./rmte share --mcp-http-plaintext --mcp-http-ttl=1h', this)">Copy</button>
+        </div>
+        <pre><code># Default read-only (4h TTL, path-jailed to --dir):
+./rmte share --mcp-http-plaintext
+
+# Read + write with shorter 1h TTL:
+./rmte share --mcp-http-plaintext --mcp-http-write --mcp-http-ttl=1h
+
+# Full shell exec (WARNING: --allow-exec escapes the file path jail and grants full OS-user control):
+./rmte share --mcp-http-plaintext --mcp-http-write --allow-exec --mcp-http-ttl=30m</code></pre>
+      </div>
+
+      <h3 style="font-size:0.95rem; font-weight:700; color:var(--text); margin-top:18px; margin-bottom:6px;">
+        Two Connection Modes (Also Copyable in Web IDE Share Modal)
+      </h3>
+      <p style="font-size:0.83rem; color:var(--text-muted); margin-bottom:10px;">
+        <strong>1. Recommended — Per-Session Bearer:</strong> Register <code>https://&lt;relay&gt;/mcp-plaintext/&lt;mcp_id&gt;</code> with header <code>Authorization: Bearer &lt;token&gt;</code>. The token stays in connector headers and never enters AI chat history. Tool schemas match stdio <code>rmte mcp</code> (filtered by host allowlist).<br>
+        <strong>2. Convenience — Static 1-URL Multi-Session:</strong> Register a single static URL <code>https://&lt;relay&gt;/mcp-plaintext</code> once, then pass the session's composite token (<code>rmte_mcp_&lt;mcp_id&gt;.&lt;token&gt;</code>) as the required <code>mcp_token</code> tool argument. Because the token appears in chat history, prefer short TTLs (e.g. <code>--mcp-http-ttl=30m</code>).
+      </p>
+      <p style="font-size:0.82rem; color:#f0883e; margin-top:8px;">
+        <strong>Community Relay Warning:</strong> Never enable <code>--mcp-http-plaintext</code> (especially combined with <code>--allow-exec</code>) on an untrusted third-party/community relay. Once a malicious relay observes the token on the first request, it can invoke allowed tools until the token expires or is revoked. Use stdio <code>rmte mcp</code> or self-host your relay.
+      </p>
+    </section>
+
     <!-- 4. Headless CLI Remote Execution -->
     <section class="card" id="headless">
       <div class="card-header">
@@ -1171,7 +1310,7 @@ echo "Remote test status: $?"</code></pre>
       <div class="faq-item">
         <div class="faq-q"><span>🔒</span> Can the central relay server see my AI prompts or code?</div>
         <div class="faq-a">
-          No. Commands, their output and file contents are encrypted and authenticated end to end with AES-GCM 256-bit keys derived locally from the session password, which never reaches the relay. The relay only sees routing IDs, message sizes and timing (polling connections keep only a transient in-memory ciphertext mailbox deleted upon ACK or idle expiry: 90s for viewers, 60s for hosts). (Web Preview traffic is the exception; see <a href="https://github.com/milio48/rmte/blob/main/SECURITY.md" style="color: var(--accent-cyan); text-decoration: underline;" target="_blank" rel="noopener">SECURITY.md</a>.)
+          With <strong>stdio <code>rmte mcp</code></strong> (the default), no: commands, output, and file contents are encrypted end-to-end with AES-GCM 256-bit keys derived locally from the session password, which never reaches the relay. However, if you opt into <strong>Remote MCP HTTP (<code>--mcp-http-plaintext</code>)</strong> or use <strong>Web Preview (<code>/p/...</code>)</strong>, those specific channels are <strong>plaintext at the relay</strong>—use them only on a trusted or self-hosted relay. See <a href="https://github.com/milio48/rmte/blob/main/SECURITY.md" style="color: var(--accent-cyan); text-decoration: underline;" target="_blank" rel="noopener">SECURITY.md</a>.
         </div>
       </div>
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (Patch: Opt-in Plaintext Remote MCP HTTP)
+
+### Remote MCP HTTP (`/mcp-plaintext`)
+- Added opt-in Streamable HTTP MCP endpoint directly on the single RMTE relay without OAuth or external tunnels (`rmte/mcp_http.go`), supporting both a **single static URL** (`POST /mcp-plaintext` routing multi-session `tools/call` via composite `mcp_token` argument `rmte_mcp_<id>.<token>`) and per-session `/mcp-plaintext/<mcp_id>` with `Authorization: Bearer <token>`.
+- Disabled by default (`--mcp-http-plaintext`); host generates a 64-bit `mcp_id` and 256-bit `mcp_token`, registering only `sha256(mcp_token)` with the relay.
+- Supports `Authorization: Bearer <token>` (recommended to keep secrets out of proxy/CDN URL logs) and `/mcp-plaintext/<mcp_id>/<token>` compatibility fallback, protected by constant-time hash comparison and dedicated `mcpAuthLimiter` rate limiting (isolated from E2EE session auth).
+- Isolated from the main E2EE session via dedicated `mcp_plaintext_req`/`mcp_plaintext_resp` frames that work over both WebSocket and HTTPS long-polling host transports without sharing the session password or AES-GCM key.
+- Enforces host-side guardrails: default read-only (`rmte_get_info`, `rmte_list_files`, `rmte_read_file`), opt-in `--mcp-http-write` for file mutations, opt-in `--allow-exec` for shell execution, mandatory workspace path jail (`sanitizePathConfined` + `rmte-*` internal file block), 1 MB request / 4 MB response caps, `--mcp-http-ttl` (default `4h`), audit logging (`MCP_PLAINTEXT` / `via-relay-mcp`), and startup warning banner.
+
 ## v0.9.0
 
 Non-breaking host transport fallback and session authentication hardening release. Protocol version remains `0.8`; existing hosts, relays, Web UI sessions, and CLI clients stay compatible.

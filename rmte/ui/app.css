@@ -2272,7 +2272,77 @@ kbd {
    SHARE MODAL SPECIFIC
    ═══════════════════════════════════════ */
 .share-modal-box {
-    max-width: 580px;
+    max-width: 600px;
+}
+.share-modal-box .modal-body {
+    max-height: 78vh;
+    overflow-y: auto;
+}
+.share-mcp-http-section {
+    padding-top: 12px;
+    border-top: 1px solid var(--color-rule);
+}
+.share-mcp-http-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.share-mcp-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--color-rule);
+    white-space: nowrap;
+}
+.share-mcp-badge-off {
+    color: var(--color-ink-3);
+    background: var(--color-paper-3);
+}
+.share-mcp-badge-warn {
+    color: var(--color-orange);
+    background: color-mix(in oklch, var(--color-orange) 12%, transparent);
+    border-color: color-mix(in oklch, var(--color-orange) 35%, transparent);
+}
+.share-mcp-badge-danger {
+    color: var(--color-red);
+    background: color-mix(in oklch, var(--color-red) 12%, transparent);
+    border-color: color-mix(in oklch, var(--color-red) 35%, transparent);
+}
+.share-mcp-disabled-box {
+    font-size: var(--text-xs);
+    color: var(--color-ink-2);
+    background: var(--color-paper-3);
+    border: 1px dashed var(--color-rule);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    line-height: 1.45;
+}
+.share-mcp-warning {
+    font-size: var(--text-xs);
+    color: var(--color-orange);
+    background: color-mix(in oklch, var(--color-orange) 10%, transparent);
+    border: 1px solid color-mix(in oklch, var(--color-orange) 35%, transparent);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    line-height: 1.45;
+    margin-bottom: 10px;
+}
+.share-mcp-warning.danger {
+    color: var(--color-red);
+    background: color-mix(in oklch, var(--color-red) 10%, transparent);
+    border-color: color-mix(in oklch, var(--color-red) 35%, transparent);
+}
+.share-mcp-subblock {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.share-sublabel {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--color-ink-2);
 }
 .share-section {
     display: flex;

@@ -589,6 +589,9 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 		Buffer          int    `json:"buffer"`
 		HostInstanceID  string `json:"host_instance_id"`
 		Transport       string `json:"transport"`
+		MCPPlaintext    bool   `json:"mcp_plaintext"`
+		MCPID           string `json:"mcp_id"`
+		MCPTokenHash    string `json:"mcp_token_hash"`
 	}
 
 	if err := json.Unmarshal(rawBody, &auth); err != nil {
@@ -626,6 +629,9 @@ func handlePollAuth(w http.ResponseWriter, r *http.Request) {
 			Buffer:          auth.Buffer,
 			HostInstanceID:  auth.HostInstanceID,
 			IsPoll:          true,
+			MCPPlaintext:    auth.MCPPlaintext,
+			MCPID:           auth.MCPID,
+			MCPTokenHash:    auth.MCPTokenHash,
 		}, func(s *Session, sid string) {
 			pc.mu.Lock()
 			pc.session = s

@@ -2,7 +2,7 @@
 
 > "I love sshx, but my endless curiosity to build it from scratch got the best of me 🥲"
 
-RMTE is a secure, real-time, multi-user remote terminal sharing system and lightweight Cloud IDE. It is built entirely in Go with a centralized WebSocket relay architecture, securing all traffic with **AES-GCM 256-bit End-to-End Encryption (E2EE)**.
+RMTE is a real-time, multi-user remote terminal sharing system and lightweight Cloud IDE built in Go. Its core relay architecture was originally designed to be **zero-knowledge**—encrypting terminal I/O, files, and control messages end-to-end with **AES-GCM 256-bit E2EE**. As practical browser-native features (**Web Preview** and opt-in **Remote MCP HTTP**) were added, those specific channels can no longer remain zero-knowledge at the relay; see the [Architecture & Security Model](#%EF%B8%8F-architecture--security-model) section and [`SECURITY.md`](SECURITY.md) for the exact trust boundaries.
 
 It allows hosts to share terminal sessions, navigate directories using a clean absolute-path File Explorer, edit files in real-time via a multi-tab Web UI, and inspect local web servers via an embedded Mini Browser—all packed into a single binary.
 
@@ -25,7 +25,7 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
 <summary><h3>✨ Key Features (click to expand)</h3></summary>
 
 * **AI Agent Gateway & Model Context Protocol (MCP) (`🤖`):**
-  * Direct zero-dependency **Model Context Protocol (MCP)** integration over stdio (`rmte mcp`) enabling local AI coding agents (Claude Desktop, Cursor, Claude Code, Antigravity) to work directly inside remote locked-down hosts/containers.
+  * Direct zero-dependency **Model Context Protocol (MCP)** integration over **E2EE stdio** (`rmte mcp`) for local AI coding agents (Claude Desktop, Cursor, Claude Code, Antigravity), plus an **opt-in plaintext Remote MCP HTTP** endpoint (`/mcp-plaintext`, off by default via `--mcp-http-plaintext`) for web AI connectors (Gemini Web, Claude Web) on trusted relays.
   * 11 built-in MCP tools: `rmte_exec`, `rmte_read_file`, `rmte_write_file`, `rmte_upload_file`, `rmte_download_file`, `rmte_list_files`, `rmte_get_info`, `rmte_mkdir`, `rmte_delete_file`, `rmte_rename_file`, and `rmte_reset_ai_tab`.
   * **Headless CLI Execution (`rmte exec`)**: Execute remote commands from local shell scripts and receive exact exit codes and clean stdout/stderr over E2EE — `share`, `exec`, and `mcp` all include automatic **HTTPS long-polling fallback** when WebSocket upgrades are blocked by proxies or strict egress sandboxes.
   * **Read-Only Human Spectator Protection**: Live visual feedback of AI commands in the Web IDE without allowing human spectators to disrupt the AI's PTY.
@@ -100,14 +100,30 @@ It allows hosts to share terminal sessions, navigate directories using a clean a
 2. **AES-GCM Binary Frames**: Terminal I/O and file contents (Tab 255) are encrypted with AES-GCM and a random 12-byte IV per frame. The frame header (direction, tab id, transfer id) is authenticated as additional data, so the relay cannot redirect, reflect or re-wrap frames.
 3. **Sealed Control Envelope**: Every viewer↔host control message (file operations, `ai_exec` and its output, tab management, presence, chat) is sealed with AES-GCM, bound to the session id and direction, and carries a per-sender sequence number plus the host's per-process epoch. The relay sees only a routing id; it cannot read, forge, reorder or replay these messages, including across host restarts.
 
-**Current limits: the relay is still trusted for the following.**
+**From Zero-Knowledge Relay to Pragmatic Trust Boundaries**
 
-* **Web Preview is not E2EE.** The browser talks HTTP to the relay, which can see preview requests, responses and cookies.
+RMTE's relay originally started with a strict **zero-knowledge** design: terminal streams, Tab 255 file transfers, and sealed control messages (including `rmte join`, `rmte exec`, and stdio `rmte mcp`) are encrypted end-to-end with keys derived from the session password, which never leaves the host or client.
+
+However, adding two browser-native convenience features means **the relay can no longer be described as strictly zero-knowledge across all features**:
+
+1. **Web Preview (`/p/<session>/<port>/`) is not E2EE.** Standard browser iframes speak plain HTTP/WebSocket to the relay's reverse proxy, so the relay can read preview requests, responses, and cookies.
+2. **Opt-in Remote MCP HTTP (`/mcp-plaintext`) is not E2EE.** Cloud AI web connectors (Gemini Web, Claude Web) send standard JSON-RPC over HTTPS directly to the relay without an E2EE client. TLS terminates at the relay (and any CDN/reverse proxy in front of it). When a host opts in with `--mcp-http-plaintext` (default OFF, read-only default), the relay can read and modify JSON-RPC tool calls and responses on that isolated MCP channel—and once it observes the token on the first request, a malicious relay could invoke allowed MCP tools until the token expires or is revoked. Combining `--mcp-http-plaintext` with `--allow-exec` grants full OS-user shell control outside the file path jail.
+
+| Channel / Feature | Host | Client / AI | Relay Operator | CDN / Reverse Proxy |
+| :--- | :---: | :---: | :---: | :---: |
+| Terminal, Tab 255 files, sealed control (`join`, `exec`, stdio `rmte mcp`) | Plaintext | Plaintext | Ciphertext only | Ciphertext only |
+| **Web Preview (`/p/<session>/<port>/`)** | Plaintext | Plaintext | **Plaintext** | **Plaintext** (if proxied) |
+| **Remote MCP HTTP (`/mcp-plaintext`, opt-in)** | Plaintext | Plaintext | **Plaintext** | **Plaintext** (if proxied) |
+
+> **Community Relay Warning:** Do **not** enable `--mcp-http-plaintext` (especially with `--allow-exec`) or sensitive Web Previews through an untrusted third-party/community relay. Use E2EE stdio (`rmte mcp`) or self-host your own relay (`rmte serve`).
+
+**Additional trust limits:**
+
 * **The browser UI is served by the relay.** A malicious relay (or anyone on the network when using plain HTTP) can serve JavaScript that captures the password before encryption, and then act as a legitimate viewer. CLI clients (`rmte join`, `exec`, `mcp`) are not affected by this.
 * **Replay** of a captured terminal frame on the same tab is still possible (binary frames have no sequence number yet).
 * **Metadata**: the relay sees routing ids, message sizes and timing, and can drop messages or spoof its own status notices (host connected/disconnected, viewer left).
 
-With `--allow-exec`, anyone holding the session password can run commands; prefer a relay you run yourself when browsers join.
+With `--allow-exec`, anyone holding the session password (or an active MCP HTTP token when `--mcp-http-plaintext` is also set) can run commands; prefer a relay you run yourself when browsers or web AI connectors join.
 
 </details>
 

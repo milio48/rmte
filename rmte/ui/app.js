@@ -1422,6 +1422,8 @@ async function onJson(msg) {
         sendJson({type:'control',action:'get_tabs'});
         sendJson({type:'control',action:'get_events'});
         sendJson({type:'control',action:'get_chat_history'});
+        mcpHttpInfo = null;
+        sendJson({type:'control',action:'get_mcp_http_info'});
         processUploadQueue();
         setTimeout(initDragAndDrop, 200);
         return;
@@ -1563,6 +1565,11 @@ async function onJson(msg) {
             break;
         }
         case'chat':appendChat(msg.sender,msg.message,msg.time,{id:msg.id,viewerId:msg.viewer_id});break;
+        case'mcp_http_info':{
+            mcpHttpInfo = msg;
+            renderShareMcpHttp();
+            break;
+        }
         case'preview_open_result':{
             const w=previewOpenWaiters.get(msg.port);
             if(w){clearTimeout(w.timer);previewOpenWaiters.delete(msg.port);msg.ok?w.resolve():w.reject(new Error(msg.message||'refused by host'));}
@@ -3880,6 +3887,94 @@ function shellQuotePosix(val){
     return "'" + String(val == null ? '' : val).replace(/'/g, "'\\''") + "'";
 }
 
+let mcpHttpInfo = null;
+
+function deriveRelayHttpBase(serverVal){
+    try {
+        const normalized = String(serverVal || '').replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+        return new URL(normalized).origin;
+    } catch (e) {
+        return location.origin;
+    }
+}
+
+function renderShareMcpHttp(){
+    const badge = document.getElementById('share-mcp-http-badge');
+    const disabledBox = document.getElementById('share-mcp-http-disabled');
+    const activeBox = document.getElementById('share-mcp-http-active');
+    const warnBox = document.getElementById('share-mcp-http-warning');
+    const metaEl = document.getElementById('share-mcp-http-meta');
+    if(!badge || !disabledBox || !activeBox) return;
+
+    const info = mcpHttpInfo;
+    if(!info || !info.enabled){
+        badge.className = 'share-mcp-badge share-mcp-badge-off';
+        if(info && info.configured && info.relay_supported === false){
+            badge.className = 'share-mcp-badge share-mcp-badge-warn';
+            badge.textContent = 'Unsupported';
+            disabledBox.innerHTML = 'Host enabled <code>--mcp-http-plaintext</code>, but the connected relay does not support <code>/mcp-plaintext</code>. Upgrade the relay binary to enable Remote MCP HTTP.';
+        } else if(info && info.revoked){
+            badge.textContent = 'Revoked';
+            disabledBox.innerHTML = 'Remote MCP HTTP token has been revoked for this session.';
+        } else if(info && info.expired){
+            badge.textContent = 'Expired';
+            disabledBox.innerHTML = 'Remote MCP HTTP token has expired. Restart host with <code>--mcp-http-plaintext</code> to issue a new token.';
+        } else {
+            badge.textContent = 'Disabled';
+            disabledBox.innerHTML = 'Opt-in endpoint is off for this session. Restart host with <code>--mcp-http-plaintext</code> (read-only default; add <code>--mcp-http-write</code> or <code>--allow-exec</code> as needed) to enable browser-based AI connectors.';
+        }
+        disabledBox.style.display = 'block';
+        activeBox.style.display = 'none';
+        return;
+    }
+
+    const serverVal = document.getElementById('server').value || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws-rmte';
+    const base = deriveRelayHttpBase(serverVal);
+    const perSessionUrl = `${base}/mcp-plaintext/${info.mcp_id}`;
+    const staticUrl = `${base}/mcp-plaintext`;
+    const bearerHeader = `Authorization: Bearer ${info.token}`;
+    const compositeToken = info.composite_token || `rmte_mcp_${info.mcp_id}.${info.token}`;
+
+    const uInp = document.getElementById('share-mcp-http-url');
+    const bInp = document.getElementById('share-mcp-http-bearer');
+    const sInp = document.getElementById('share-mcp-http-static-url');
+    const cInp = document.getElementById('share-mcp-http-composite');
+    if(uInp) uInp.value = perSessionUrl;
+    if(bInp) bInp.value = bearerHeader;
+    if(sInp) sInp.value = staticUrl;
+    if(cInp) cInp.value = compositeToken;
+
+    const caps = ['Read-only'];
+    if(info.allow_write) caps.push('Write');
+    if(info.allow_exec) caps.push('Exec');
+    badge.textContent = info.allow_exec ? 'Plaintext + Exec' : (info.allow_write ? 'Plaintext + Write' : 'Plaintext (RO)');
+    badge.className = 'share-mcp-badge ' + (info.allow_exec ? 'share-mcp-badge-danger' : 'share-mcp-badge-warn');
+
+    if(warnBox){
+        if(info.allow_exec){
+            warnBox.className = 'share-mcp-warning danger';
+            warnBox.innerHTML = '<strong>Plaintext at relay + Shell Exec active:</strong> combining <code>--mcp-http-plaintext</code> with <code>--allow-exec</code> gives the relay operator (and anyone holding this token) full OS-user shell control outside the file path jail. Use only on a relay you control.';
+        } else {
+            warnBox.className = 'share-mcp-warning';
+            warnBox.innerHTML = '<strong>Plaintext at relay:</strong> the relay can read and modify MCP requests and responses on this channel. Only use with a trusted relay (never on untrusted community relays).';
+        }
+    }
+
+    if(metaEl){
+        const expiryText = info.expires_at ? `Expires: ${new Date(info.expires_at).toLocaleString()}` : 'TTL: session lifetime';
+        metaEl.textContent = `Capabilities: ${caps.join(', ')} · Path-jailed to host --dir · ${expiryText}`;
+    }
+
+    disabledBox.style.display = 'none';
+    activeBox.style.display = 'block';
+}
+
+function copyMcpHttpField(inputId, btnId){
+    const inp = document.getElementById(inputId);
+    if(!inp) return;
+    copyToClip(inp.value, document.getElementById(btnId));
+}
+
 function toggleShareModal(show){
     const m=document.getElementById('share-modal');
     if(!m)return;
@@ -3919,6 +4014,11 @@ function toggleShareModal(show){
         const execCmd = `rmte exec --server-relay=${qServer} --id=${qSid} --pass=${qPass} -- '<command>'`;
         const execInp = document.getElementById('share-exec-input');
         if(execInp) execInp.value = execCmd;
+
+        renderShareMcpHttp();
+        if(ws && ws.readyState === WebSocket.OPEN){
+            sendJson({type:'control',action:'get_mcp_http_info'});
+        }
     }
 }
 

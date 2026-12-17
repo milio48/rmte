@@ -94,6 +94,12 @@ type Session struct {
 	SmuxSession    *smux.Session
 	SmuxMu         sync.RWMutex
 
+	// Opt-in Plaintext Remote MCP HTTP fields (off by default)
+	MCPPlaintextEnabled bool
+	MCPID               string
+	MCPTokenHash        string
+	MCPPending          map[string]chan mcpPlaintextReply
+
 	// Reconnect grace period fields
 	ReconnectTimer *time.Timer
 
@@ -182,6 +188,8 @@ func runServer(cfg *ServeConfig) {
 	mux.HandleFunc(cfg.WSPath+"-proxy", handleWSProxy)
 	mux.HandleFunc(relayPollPrefixForWS(cfg.WSPath), handlePollHTTP)
 	mux.HandleFunc("/p/", handlePreviewHTTP)
+	mux.HandleFunc(mcpPlaintextStaticPath, handleMCPPlaintextHTTP)
+	mux.HandleFunc(mcpPlaintextPathPrefix, handleMCPPlaintextHTTP)
 	if !cfg.NoWeb {
 		setupWebHandler(mux, cfg.WebPath, cfg.WSPath)
 	}
@@ -267,6 +275,9 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		Preview         bool   `json:"preview"`
 		Buffer          int    `json:"buffer"`
 		HostInstanceID  string `json:"host_instance_id"`
+		MCPPlaintext    bool   `json:"mcp_plaintext"`
+		MCPID           string `json:"mcp_id"`
+		MCPTokenHash    string `json:"mcp_token_hash"`
 	}
 
 	if err := json.Unmarshal(msg, &auth); err != nil || auth.Type != "auth" {
@@ -288,6 +299,9 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			Buffer:          auth.Buffer,
 			HostInstanceID:  auth.HostInstanceID,
 			IsPoll:          false,
+			MCPPlaintext:    auth.MCPPlaintext,
+			MCPID:           auth.MCPID,
+			MCPTokenHash:    auth.MCPTokenHash,
 		}, func(_ *Session, _ string) {
 			// Start write queue before sharing conn in Session.Host.
 			conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
@@ -514,6 +528,9 @@ type hostAuthRequest struct {
 	Buffer          int
 	HostInstanceID  string
 	IsPoll          bool
+	MCPPlaintext    bool
+	MCPID           string
+	MCPTokenHash    string
 }
 
 // registerOrResumeHost validates and registers (or resumes) a host connection
@@ -540,6 +557,8 @@ func registerOrResumeHost(
 		// Phase 1: Web Preview over HTTPS polling is disabled.
 		previewReq = false
 	}
+	mcpReq := req.MCPPlaintext && len(req.MCPID) >= 8 && len(req.MCPID) <= 64 && len(req.MCPTokenHash) == 64
+	var prevMCPID string
 
 	var sessionID string
 	sessionMu.Lock()
@@ -590,9 +609,25 @@ func registerOrResumeHost(
 				if onAccept != nil {
 					onAccept(existingSess, reqID)
 				}
+				if mcpReq && isMCPPlaintextIDTakenByOther(req.MCPID, existingSess) {
+					existingSess.Mutex.Unlock()
+					sessionMu.Unlock()
+					fmt.Printf("Host rejected from %s: mcp_id %q is already in use\n", remoteAddr, req.MCPID)
+					return nil, "", nil, http.StatusConflict, "mcp_id is already in use by another session"
+				}
 				existingSess.Host = conn
 				existingSess.HostIP = clientIP
 				existingSess.HostInstanceID = req.HostInstanceID
+				prevMCPID = existingSess.MCPID
+				if mcpReq {
+					existingSess.MCPPlaintextEnabled = true
+					existingSess.MCPID = req.MCPID
+					existingSess.MCPTokenHash = req.MCPTokenHash
+				} else {
+					existingSess.MCPPlaintextEnabled = false
+					existingSess.MCPID = ""
+					existingSess.MCPTokenHash = ""
+				}
 
 				// Notify viewers that host reconnected
 				hostUpMsg, _ := json.Marshal(map[string]interface{}{
@@ -656,23 +691,45 @@ func registerOrResumeHost(
 			fmt.Printf("Host rejected from %s: relay session capacity reached (%d/%d)\n", remoteAddr, len(sessions), serverCfg.MaxSessions)
 			return nil, "", nil, http.StatusForbidden, fmt.Sprintf("relay session capacity reached (limit: %d sessions)", serverCfg.MaxSessions)
 		}
+		if mcpReq && isMCPPlaintextIDTakenByOther(req.MCPID, nil) {
+			sessionMu.Unlock()
+			fmt.Printf("Host rejected from %s: mcp_id %q is already in use\n", remoteAddr, req.MCPID)
+			return nil, "", nil, http.StatusConflict, "mcp_id is already in use by another session"
+		}
 
 		s = &Session{
-			ID:             sessionID,
-			Host:           conn,
-			Viewers:        make(map[string]map[string]relayConn),
-			AuthToken:      req.AuthToken,
-			PreviewEnabled: previewReq,
-			PreviewGen:     1,
-			ProxySecret:    proxySecret,
-			HostIP:         clientIP,
-			HostInstanceID: req.HostInstanceID,
-			CreatedAt:      time.Now(),
+			ID:                  sessionID,
+			Host:                conn,
+			Viewers:             make(map[string]map[string]relayConn),
+			AuthToken:           req.AuthToken,
+			PreviewEnabled:      previewReq,
+			PreviewGen:          1,
+			ProxySecret:         proxySecret,
+			MCPPlaintextEnabled: mcpReq,
+			HostIP:              clientIP,
+			HostInstanceID:      req.HostInstanceID,
+			CreatedAt:           time.Now(),
+		}
+		if mcpReq {
+			s.MCPID = req.MCPID
+			s.MCPTokenHash = req.MCPTokenHash
 		}
 		if onAccept != nil {
 			onAccept(s, sessionID)
 		}
 		sessions[sessionID] = s
+	}
+	// Update mcpPlaintextIndex while still holding sessionMu so concurrent
+	// host registrations cannot race to claim the same mcp_id.
+	if prevMCPID != "" && (!mcpReq || prevMCPID != req.MCPID) {
+		mcpPlaintextMu.Lock()
+		if cur := mcpPlaintextIndex[prevMCPID]; cur == s {
+			delete(mcpPlaintextIndex, prevMCPID)
+		}
+		mcpPlaintextMu.Unlock()
+	}
+	if mcpReq {
+		registerMCPPlaintextSession(req.MCPID, s)
 	}
 	hostInstanceID := s.HostInstanceID
 	sessionMu.Unlock()
@@ -708,6 +765,10 @@ func registerOrResumeHost(
 		resp["capabilities"] = []string{"preview_v1"}
 	} else if req.IsPoll {
 		resp["preview_enabled"] = false
+	}
+	if mcpReq {
+		resp["mcp_plaintext_enabled"] = true
+		resp["mcp_plaintext_path"] = mcpPlaintextPathPrefix + req.MCPID
 	}
 
 	return s, sessionID, resp, http.StatusOK, ""
@@ -790,6 +851,7 @@ func detachHostToGrace(sessionID string, conn relayConn) {
 		sessionMu.Unlock()
 
 		if closed {
+			unregisterMCPPlaintextSession(sess)
 			saveAdminState()
 		}
 	})
@@ -844,6 +906,15 @@ func routeHostFrameIfActive(s *Session, expectedHost relayConn, mt int, data []b
 			return false
 		}
 		if unmarshalErr == nil {
+			if msgType, _ := ctrl["type"].(string); msgType == mcpPlaintextRespType {
+				s.Mutex.RUnlock()
+				reqID, _ := ctrl["req_id"].(string)
+				statusF, _ := ctrl["status"].(float64)
+				bodyStr, _ := ctrl["body"].(string)
+				deliverMCPPlaintextResponse(s, reqID, int(statusF), []byte(bodyStr))
+				atomic.AddUint64(&s.BytesRx, msgLen)
+				return true
+			}
 			targetConn, hasTarget := ctrl["target_conn"].(string)
 			if hasTarget && targetConn != "" {
 				for _, conns := range s.Viewers {

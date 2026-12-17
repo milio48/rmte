@@ -155,35 +155,38 @@ func resolveCredential(flagVal string, flagSet bool, passFile string, envKey str
 
 // ServeConfig holds all options for `rmte serve`.
 type ServeConfig struct {
-	Mode          string
-	Port          int
-	Pass          string
-	PassGenerated bool
-	PassSource    CredentialSource
-	Buffer        int
-	WebPath       string
-	WSPath        string
-	PublicURL     string
-	Public        bool
-	NoWeb         bool
-	NoCLI         bool
-	Preview       bool   // enable Embedded Web Browser Preview reverse proxy
-	AllowExec     bool   // allow remote command execution via MCP or CLI exec
-	Quiet         bool   // run in background (daemon) and print startup banner + PID
-	Dir           string // initial working directory for host
-	ID            string // custom session ID for host (optional)
-	InternalToken string // used by the embedded host in standalone mode
-	AdminPath     string // HTTP path for Admin Dashboard (e.g. /admin or /admin-rmte)
-	AdminPass     string // Password for Admin Dashboard (disabled if empty)
-	Insecure      bool   // Skip TLS certificate verification
-	Sandbox       bool   // Restrict file manager and MCP file tools to Dir root
-	PreviewPorts  string // Fixed Web Preview port allowlist, e.g. "3000,5173" (empty = open on demand)
-	WSOrigins     string // Extra browser origins allowed to open WebSockets (comma-separated)
-	TrustedProxy  string // Proxies whose forwarding headers are trusted for client IPs (CIDRs, "loopback", "private", "none")
-	MaxBuffer     int    // Max buffer limit in MB per session (0 = relay default of 256 MB)
-	MaxSessions   int    // Max concurrent active sessions (0 = unlimited)
-	MaxViewers    int    // Max viewer connections per session
-	MaxChat       int    // Max chat history messages retained in memory on host (default 50; 0 to disable)
+	Mode             string
+	Port             int
+	Pass             string
+	PassGenerated    bool
+	PassSource       CredentialSource
+	Buffer           int
+	WebPath          string
+	WSPath           string
+	PublicURL        string
+	Public           bool
+	NoWeb            bool
+	NoCLI            bool
+	Preview          bool          // enable Embedded Web Browser Preview reverse proxy
+	AllowExec        bool          // allow remote command execution via MCP or CLI exec
+	MCPHTTPPlaintext bool          // opt-in plaintext Remote MCP HTTP endpoint on relay (default false)
+	MCPHTTPWrite     bool          // allow file writes via plaintext MCP HTTP (default false)
+	MCPHTTPTTL       time.Duration // token TTL for plaintext MCP HTTP (0 = session lifetime)
+	Quiet            bool          // run in background (daemon) and print startup banner + PID
+	Dir              string        // initial working directory for host
+	ID               string        // custom session ID for host (optional)
+	InternalToken    string        // used by the embedded host in standalone mode
+	AdminPath        string        // HTTP path for Admin Dashboard (e.g. /admin or /admin-rmte)
+	AdminPass        string        // Password for Admin Dashboard (disabled if empty)
+	Insecure         bool          // Skip TLS certificate verification
+	Sandbox          bool          // Restrict file manager and MCP file tools to Dir root
+	PreviewPorts     string        // Fixed Web Preview port allowlist, e.g. "3000,5173" (empty = open on demand)
+	WSOrigins        string        // Extra browser origins allowed to open WebSockets (comma-separated)
+	TrustedProxy     string        // Proxies whose forwarding headers are trusted for client IPs (CIDRs, "loopback", "private", "none")
+	MaxBuffer        int           // Max buffer limit in MB per session (0 = relay default of 256 MB)
+	MaxSessions      int           // Max concurrent active sessions (0 = unlimited)
+	MaxViewers       int           // Max viewer connections per session
+	MaxChat          int           // Max chat history messages retained in memory on host (default 50; 0 to disable)
 }
 
 var origArgs []string
@@ -271,6 +274,9 @@ func cmdServe() {
 	flag.StringVar(&cfg.PreviewPorts, "preview-ports", "", "Only allow Web Preview of these ports, e.g. 3000,5173,8000-8010 (default: ports viewers open explicitly)")
 	flag.BoolVar(&cfg.AllowExec, "allow-exec", false, "Allow remote command execution via MCP or CLI exec")
 	flag.BoolVar(&cfg.AllowExec, "enable-ai", false, "Alias for --allow-exec")
+	flag.BoolVar(&cfg.MCPHTTPPlaintext, "mcp-http-plaintext", false, "Enable opt-in plaintext Remote MCP HTTP endpoint on relay (/mcp-plaintext; relay can read MCP traffic)")
+	flag.BoolVar(&cfg.MCPHTTPWrite, "mcp-http-write", false, "Allow workspace file write/mkdir/rename/delete over --mcp-http-plaintext (default read-only)")
+	flag.DurationVar(&cfg.MCPHTTPTTL, "mcp-http-ttl", mcpPlaintextDefaultTTL, "Token lifetime for --mcp-http-plaintext (e.g. 4h, 30m; 0 = session lifetime)")
 	flag.BoolVar(&cfg.Sandbox, "sandbox", false, "Restrict file manager and MCP file tools to project directory")
 	flag.BoolVar(&cfg.Sandbox, "dir-only", false, "Alias for --sandbox")
 	flag.BoolVar(&cfg.Quiet, "quiet", false, "Run in background (detached) and print connection info with PID")
@@ -348,6 +354,12 @@ func cmdServe() {
 	if cfg.MaxChat < 0 {
 		fatalf("Error: --max-chat must be >= 0")
 	}
+	if cfg.MCPHTTPWrite && !cfg.MCPHTTPPlaintext {
+		fatalf("Error: --mcp-http-write requires --mcp-http-plaintext")
+	}
+	if cfg.MCPHTTPTTL < 0 {
+		fatalf("Error: --mcp-http-ttl must be >= 0")
+	}
 
 	if cfg.Dir != "" {
 		absDir, err := filepath.Abs(cfg.Dir)
@@ -394,6 +406,9 @@ func cmdServe() {
 		if cfg.AdminPath == "/p" || cfg.AdminPath == "/p/" {
 			fatalf("Error: --admin-path cannot be %q (reserved for Web Browser Preview)", cfg.AdminPath)
 		}
+		if cfg.AdminPath == "/mcp-plaintext" || strings.HasPrefix(cfg.AdminPath, mcpPlaintextPathPrefix) {
+			fatalf("Error: --admin-path cannot conflict with %s", mcpPlaintextPathPrefix)
+		}
 		if cfg.AdminPath == "/favicon.ico" || cfg.AdminPath == "/favicon.ico/" {
 			fatalf("Error: --admin-path cannot conflict with /favicon.ico")
 		}
@@ -406,6 +421,9 @@ func cmdServe() {
 	if cfg.Mode == modeRelay {
 		if passSet || bufferSet || passFile != "" {
 			fmt.Println("Warning: --pass and --buffer are ignored in relay mode (they belong to hosts).")
+		}
+		if cfg.MCPHTTPPlaintext {
+			fmt.Println("Warning: --mcp-http-plaintext (and --mcp-http-write/--mcp-http-ttl) are host opt-in flags and are ignored in relay mode; the relay automatically serves /mcp-plaintext for opted-in hosts.")
 		}
 		cfg.Pass = ""
 	} else if cfg.Pass == "" {
@@ -476,6 +494,9 @@ func parseShareOptions(args []string) (HostOptions, error) {
 	previewPorts := fs.String("preview-ports", "", "Only allow Web Preview of these ports, e.g. 3000,5173,8000-8010")
 	allowExec := fs.Bool("allow-exec", false, "Allow remote command execution via MCP or CLI exec")
 	enableAI := fs.Bool("enable-ai", false, "Alias for --allow-exec")
+	mcpPlaintext := fs.Bool("mcp-http-plaintext", false, "Enable opt-in plaintext Remote MCP HTTP endpoint on relay (/mcp-plaintext; relay can read MCP traffic)")
+	mcpWrite := fs.Bool("mcp-http-write", false, "Allow workspace file write/mkdir/rename/delete over --mcp-http-plaintext (default read-only)")
+	mcpTTL := fs.Duration("mcp-http-ttl", mcpPlaintextDefaultTTL, "Token lifetime for --mcp-http-plaintext (e.g. 4h, 30m; 0 = session lifetime)")
 	sandbox := fs.Bool("sandbox", false, "Restrict file manager and MCP file tools to project directory")
 	dirOnly := fs.Bool("dir-only", false, "Alias for --sandbox")
 	quiet := fs.Bool("quiet", false, "Run in background (detached) and print connection info with PID")
@@ -535,6 +556,12 @@ func parseShareOptions(args []string) (HostOptions, error) {
 	if *maxChat < 0 {
 		return HostOptions{}, fmt.Errorf("--max-chat must be >= 0")
 	}
+	if *mcpWrite && !*mcpPlaintext {
+		return HostOptions{}, fmt.Errorf("--mcp-http-write requires --mcp-http-plaintext")
+	}
+	if *mcpTTL < 0 {
+		return HostOptions{}, fmt.Errorf("--mcp-http-ttl must be >= 0")
+	}
 
 	var cleanID string
 	if resolvedID != "" {
@@ -563,21 +590,24 @@ func parseShareOptions(args []string) (HostOptions, error) {
 	}
 
 	opts := HostOptions{
-		PreviewPorts: allowedPreviewPorts,
-		DialURL:      relayURL,
-		PublicURL:    relayURL,
-		Pass:         resolvedPass,
-		PassSource:   passSource,
-		Buffer:       *bufferMB,
-		MaxChat:      *maxChat,
-		Mode:         modeShare,
-		Dir:          cleanDir,
-		ID:           cleanID,
-		Preview:      *webPreview && *preview,
-		AllowExec:    *allowExec || *enableAI,
-		Sandbox:      *sandbox || *dirOnly,
-		Insecure:     *insecure || *skipTLS,
-		Quiet:        *quiet || *q,
+		PreviewPorts:     allowedPreviewPorts,
+		DialURL:          relayURL,
+		PublicURL:        relayURL,
+		Pass:             resolvedPass,
+		PassSource:       passSource,
+		Buffer:           *bufferMB,
+		MaxChat:          *maxChat,
+		Mode:             modeShare,
+		Dir:              cleanDir,
+		ID:               cleanID,
+		Preview:          *webPreview && *preview,
+		AllowExec:        *allowExec || *enableAI,
+		Sandbox:          *sandbox || *dirOnly,
+		MCPHTTPPlaintext: *mcpPlaintext,
+		MCPHTTPWrite:     *mcpWrite,
+		MCPHTTPTTL:       *mcpTTL,
+		Insecure:         *insecure || *skipTLS,
+		Quiet:            *quiet || *q,
 	}
 	if opts.Pass == "" {
 		opts.Pass = generatePassword(12)
@@ -840,21 +870,24 @@ func runServeAndShare(cfg *ServeConfig) {
 
 	relayURL, _ := resolvePublicRelayURL(cfg.PublicURL, cfg.Port, cfg.WSPath)
 	runHost(HostOptions{
-		DialURL:       fmt.Sprintf("ws://127.0.0.1:%d%s", cfg.Port, cfg.WSPath),
-		PublicURL:     relayURL,
-		Pass:          cfg.Pass,
-		PassGenerated: cfg.PassGenerated,
-		Buffer:        cfg.Buffer,
-		MaxChat:       cfg.MaxChat,
-		InternalToken: cfg.InternalToken,
-		Mode:          cfg.Mode,
-		Dir:           cfg.Dir,
-		ID:            cfg.ID,
-		Preview:       cfg.Preview,
-		PreviewPorts:  previewPorts,
-		AllowExec:     cfg.AllowExec,
-		Sandbox:       cfg.Sandbox,
-		Serve:         cfg,
+		DialURL:          fmt.Sprintf("ws://127.0.0.1:%d%s", cfg.Port, cfg.WSPath),
+		PublicURL:        relayURL,
+		Pass:             cfg.Pass,
+		PassGenerated:    cfg.PassGenerated,
+		Buffer:           cfg.Buffer,
+		MaxChat:          cfg.MaxChat,
+		InternalToken:    cfg.InternalToken,
+		Mode:             cfg.Mode,
+		Dir:              cfg.Dir,
+		ID:               cfg.ID,
+		Preview:          cfg.Preview,
+		PreviewPorts:     previewPorts,
+		AllowExec:        cfg.AllowExec,
+		Sandbox:          cfg.Sandbox,
+		MCPHTTPPlaintext: cfg.MCPHTTPPlaintext,
+		MCPHTTPWrite:     cfg.MCPHTTPWrite,
+		MCPHTTPTTL:       cfg.MCPHTTPTTL,
+		Serve:            cfg,
 	})
 }
 
@@ -933,6 +966,9 @@ Notes:
   * Web Browser Preview is enabled by default for share over WebSocket (use --web-preview
     for serve; unavailable when a host connects via HTTPS polling).
   * Remote execution (exec/mcp) requires host started with --allow-exec.
+  * Remote HTTP MCP (--mcp-http-plaintext) is opt-in, default read-only, confined to
+    workspace root, and PLAINTEXT at the relay (/mcp-plaintext/<id>); add --mcp-http-write
+    for file writes, --allow-exec for shell execution, and --mcp-http-ttl=4h for expiry.
   * share/exec/mcp automatically fall back to HTTPS polling when WebSocket upgrades are
     blocked by a proxy; set RMTE_TRANSPORT=auto|ws|https to control transport selection.
   * Default bind for serve is 127.0.0.1; use --public to bind 0.0.0.0.

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // resolvePublicRelayURL computes the advertised public WebSocket relay URL from --public-url.
@@ -74,25 +75,31 @@ func resolvePublicRelayURL(raw string, port int, wsPath string) (relayURL string
 
 // BannerInfo holds everything printed in the startup banner of `serve` and `share`.
 type BannerInfo struct {
-	Mode          string // standalone | hybrid | relay | share
-	Bind          string // only for serve
-	PublicURL     string // only for serve
-	Port          int    // only for serve
-	RelayURL      string // public WebSocket URL of the relay
-	WebPath       string
-	WSPath        string
-	Pass          string
-	PassGenerated bool
-	PassSource    CredentialSource
-	SessionID     string // empty in relay mode
-	Buffer        int
-	NoWeb         bool
-	NoCLI         bool
-	Preview       bool
-	AllowExec     bool
-	Dir           string
-	Sandbox       bool
-	Transport     string // "ws" | "https" (optional; shown when using HTTPS polling)
+	Mode             string // standalone | hybrid | relay | share
+	Bind             string // only for serve
+	PublicURL        string // only for serve
+	Port             int    // only for serve
+	RelayURL         string // public WebSocket URL of the relay
+	WebPath          string
+	WSPath           string
+	Pass             string
+	PassGenerated    bool
+	PassSource       CredentialSource
+	SessionID        string // empty in relay mode
+	Buffer           int
+	NoWeb            bool
+	NoCLI            bool
+	Preview          bool
+	AllowExec        bool
+	Dir              string
+	Sandbox          bool
+	Transport        string // "ws" | "https" (optional; shown when using HTTPS polling)
+	MCPHTTPPlaintext bool
+	MCPHTTPWrite     bool
+	MCPHTTPID        string
+	MCPHTTPToken     string
+	MCPHTTPPath      string
+	MCPHTTPTTL       time.Duration
 }
 
 func bannerFromServe(cfg *ServeConfig, sessionID string) BannerInfo {
@@ -210,6 +217,29 @@ func printBanner(b BannerInfo) {
 		line("AI Exec / MCP", "❌ Disabled (start with --allow-exec)")
 	}
 
+	if b.MCPHTTPPlaintext {
+		scope := "read-only (workspace jail)"
+		if b.MCPHTTPWrite && b.AllowExec {
+			scope = "read + write + shell exec (workspace file jail)"
+		} else if b.MCPHTTPWrite {
+			scope = "read + write (workspace jail)"
+		} else if b.AllowExec {
+			scope = "read-only + shell exec (workspace file jail)"
+		}
+		ttlStr := "session lifetime"
+		if b.MCPHTTPTTL > 0 {
+			ttlStr = b.MCPHTTPTTL.String()
+		}
+		line("MCP Plaintext", fmt.Sprintf("⚠️  ACTIVE (%s, TTL: %s)", scope, ttlStr))
+		sb.WriteString("\n⚠️  WARNING: /mcp-plaintext is ACTIVE. The relay (and any CDN/proxy)\n")
+		sb.WriteString("   can read all MCP JSON-RPC traffic and invoke allowed tools while this\n")
+		sb.WriteString("   token is active. Main session E2EE (terminal/files/viewers) stays isolated.\n")
+		if b.AllowExec {
+			sb.WriteString("   ⚠️  --allow-exec is ALSO active: shell commands bypass the file path jail\n")
+			sb.WriteString("   and grant full OS-user control to anyone holding this MCP token (or the relay).\n")
+		}
+	}
+
 	passDisplay := b.Pass
 	if passDisplay == "" {
 		passDisplay = "<your-password>"
@@ -234,6 +264,13 @@ func printBanner(b BannerInfo) {
 		} else {
 			fmt.Fprintf(&sb, "\nAI Agent (MCP Config) & Headless CLI Exec:\n  Disabled on host. To enable for Claude/Cursor: restart with --allow-exec\n")
 		}
+		if b.MCPHTTPPlaintext && b.MCPHTTPPath != "" && b.MCPHTTPToken != "" {
+			mcpStaticURL := buildMCPPlaintextURL(b.RelayURL, mcpPlaintextStaticPath)
+			mcpSessionURL := buildMCPPlaintextURL(b.RelayURL, b.MCPHTTPPath)
+			compositeToken := mcpPlaintextTokenPrefix + b.MCPHTTPID + "." + b.MCPHTTPToken
+			fmt.Fprintf(&sb, "\nRemote MCP HTTP (PLAINTEXT at relay — Bearer per-session recommended):\n  Per-Session URL: %s\n  Header:          Authorization: Bearer %s\n  Static Multi-Session (convenience; token enters chat history, use short TTL):\n    Connector URL: %s  (Auth: None)\n    Session Token: %s\n",
+				mcpSessionURL, b.MCPHTTPToken, mcpStaticURL, compositeToken)
+		}
 		if b.Mode == modeHybrid {
 			fmt.Fprintf(&sb, "\nConnect more hosts to this relay:\n  rmte share --server-relay=\"%s\" --pass=\"secret\"\n", b.RelayURL)
 		}
@@ -243,4 +280,16 @@ func printBanner(b BannerInfo) {
 	}
 	sb.WriteString("\n")
 	fmt.Print(sb.String())
+}
+
+func buildMCPPlaintextURL(serverURL, mcpPath string) string {
+	parsed, err := url.Parse(serverURL)
+	if err != nil {
+		return mcpPath
+	}
+	scheme := "http"
+	if parsed.Scheme == "wss" || parsed.Scheme == "https" {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s%s", scheme, parsed.Host, mcpPath)
 }

@@ -186,6 +186,8 @@ func terminateSession(sessionID string) bool {
 	sess.Mutex.Unlock()
 	sessionMu.Unlock()
 
+	unregisterMCPPlaintextSession(sess)
+
 	sess.SmuxMu.Lock()
 	if sess.SmuxSession != nil {
 		_ = sess.SmuxSession.Close()

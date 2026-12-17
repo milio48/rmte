@@ -56,6 +56,11 @@ func resetPollTestGlobals(t *testing.T) {
 		pollClosedReasons = make(map[string]pollClosedEntry)
 		pollRegMu.Unlock()
 		resetSessionAuthLimiter()
+		resetMCPAuthLimiter()
+		mcpPlaintextMu.Lock()
+		mcpPlaintextIndex = make(map[string]*Session)
+		mcpPlaintextMu.Unlock()
+		resetHostMCPPlaintext()
 
 		serverCfg = origCfg
 		hostWorkDir = origHostWorkDir

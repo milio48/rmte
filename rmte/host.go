@@ -214,24 +214,27 @@ func getHostChatHistory() []map[string]interface{} {
 
 // HostOptions configures a host session (used by `serve` and `share`).
 type HostOptions struct {
-	DialURL       string // URL actually dialed (may be loopback)
-	PublicURL     string // URL shown in printed links
-	Pass          string
-	PassGenerated bool
-	PassSource    CredentialSource
-	Buffer        int
-	MaxChat       int // Max chat history retained on host (default 50; 0 disables retention)
-	InternalToken string
-	Mode          string       // standalone | hybrid | share
-	Dir           string       // initial working directory
-	ID            string       // custom session ID (optional)
-	Preview       bool         // enable Embedded Web Browser Preview reverse proxy
-	PreviewPorts  []int        // fixed preview allowlist (--preview-ports); empty = open on demand
-	AllowExec     bool         // allow remote command execution via MCP or CLI exec
-	Sandbox       bool         // restrict file manager and MCP file tools to Dir root
-	Insecure      bool         // skip TLS certificate verification
-	Quiet         bool         // run in background (daemon)
-	Serve         *ServeConfig // non-nil when embedded in `serve`
+	DialURL          string // URL actually dialed (may be loopback)
+	PublicURL        string // URL shown in printed links
+	Pass             string
+	PassGenerated    bool
+	PassSource       CredentialSource
+	Buffer           int
+	MaxChat          int // Max chat history retained on host (default 50; 0 disables retention)
+	InternalToken    string
+	Mode             string        // standalone | hybrid | share
+	Dir              string        // initial working directory
+	ID               string        // custom session ID (optional)
+	Preview          bool          // enable Embedded Web Browser Preview reverse proxy
+	PreviewPorts     []int         // fixed preview allowlist (--preview-ports); empty = open on demand
+	AllowExec        bool          // allow remote command execution via MCP or CLI exec
+	Sandbox          bool          // restrict file manager and MCP file tools to Dir root
+	MCPHTTPPlaintext bool          // opt-in plaintext Remote MCP HTTP endpoint on relay (default false)
+	MCPHTTPWrite     bool          // allow file write/mkdir/rename/delete via plaintext MCP HTTP (default false)
+	MCPHTTPTTL       time.Duration // token TTL for plaintext MCP HTTP (0 = session lifetime)
+	Insecure         bool          // skip TLS certificate verification
+	Quiet            bool          // run in background (daemon)
+	Serve            *ServeConfig  // non-nil when embedded in `serve`
 }
 
 var (
@@ -364,6 +367,9 @@ func runHost(opts HostOptions) {
 		}
 	}
 
+	mcpState := initHostMCPPlaintext(opts)
+	defer resetHostMCPPlaintext()
+
 	conn, authResp, usedTransport, err := dialAndAuthHost(opts, sessionID, hostAuthToken, getHostInstanceID(), transportMode)
 	if err != nil {
 		fatalf("%v", err)
@@ -412,6 +418,19 @@ func runHost(opts HostOptions) {
 			Dir:           opts.Dir,
 			Sandbox:       opts.Sandbox,
 			Transport:     usedTransport,
+		}
+	}
+	if opts.MCPHTTPPlaintext && mcpState.Enabled {
+		setHostMCPPlaintextRelaySupported(authResp.MCPPlaintextEnabled)
+		if authResp.MCPPlaintextEnabled {
+			info.MCPHTTPPlaintext = true
+			info.MCPHTTPWrite = opts.MCPHTTPWrite
+			info.MCPHTTPID = mcpState.MCPID
+			info.MCPHTTPToken = mcpState.Token
+			info.MCPHTTPPath = authResp.MCPPlaintextPath
+			info.MCPHTTPTTL = opts.MCPHTTPTTL
+		} else {
+			fmt.Printf("\n\033[33m⚠️  [MCP Plaintext] Relay did not enable /mcp-plaintext (upgrade relay to a version supporting --mcp-http-plaintext).\033[0m\n")
 		}
 	}
 	printBanner(info)
@@ -504,6 +523,9 @@ func runHost(opts HostOptions) {
 
 			conn = newConn
 			setHostTransport(newTransport)
+			if opts.MCPHTTPPlaintext && mcpState.Enabled {
+				setHostMCPPlaintextRelaySupported(newAuthResp.MCPPlaintextEnabled)
+			}
 			if newTransport == pollTransportHTTPS {
 				stopPreviewProxy()
 			} else if opts.Preview && newAuthResp.PreviewEnabled && newAuthResp.ProxySecret != "" {
@@ -606,6 +628,9 @@ func runHost(opts HostOptions) {
 				}
 			}
 		} else if mt == websocket.TextMessage {
+			if tryHandleHostMCPPlaintext(conn, data) {
+				continue
+			}
 			if ctrl, ok := hostAcceptControl(conn, data); ok {
 				action, _ := ctrl["action"].(string)
 				switch action {
@@ -641,6 +666,9 @@ func runHost(opts HostOptions) {
 						logEvent(conn, "PREVIEW_OPEN", viewerName, fmt.Sprintf("Port %d opened for preview", port))
 					}
 					conn.WriteJSON(result)
+				case "get_mcp_http_info":
+					targetConn, _ := ctrl["target_conn"].(string)
+					conn.WriteJSON(buildHostMCPHTTPInfoPayload(targetConn))
 				case "get_tabs":
 					tabsMu.RLock()
 					activeTabs := make([]int, 0)
@@ -931,6 +959,11 @@ func dialAndAuthHostWS(opts HostOptions, sessionID, authToken, hostInstanceID st
 	}
 	if opts.InternalToken != "" {
 		auth["internal_token"] = opts.InternalToken
+	}
+	if st := getHostMCPPlaintextState(); opts.MCPHTTPPlaintext && st.Enabled {
+		auth["mcp_plaintext"] = true
+		auth["mcp_id"] = st.MCPID
+		auth["mcp_token_hash"] = st.TokenHash
 	}
 
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
@@ -2002,6 +2035,31 @@ func handleRenameFile(oldPath, newPath, targetConn string, conn botTransport) {
 	handleRenameFileWithOptions(oldPath, newPath, false, targetConn, conn)
 }
 
+var errRenameDestExists = errors.New("destination already exists")
+
+// prepareRenamePaths checks source existence, blocks overwriting a distinct
+// destination unless overwrite is true (still permitting Windows case-only
+// renames), and ensures the parent directory for absNew exists.
+func prepareRenamePaths(absOld, absNew string, overwrite bool) error {
+	oldInfo, err := os.Stat(absOld)
+	if err != nil {
+		return fmt.Errorf("source not found: %w", err)
+	}
+	if newInfo, err := os.Lstat(absNew); err == nil {
+		// Allow case-only renames on case-insensitive filesystems (os.SameFile == true),
+		// but refuse silently clobbering a distinct existing destination unless overwrite is requested.
+		if !os.SameFile(oldInfo, newInfo) && !overwrite {
+			return fmt.Errorf("%w: %s", errRenameDestExists, filepath.Base(absNew))
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot check destination: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absNew), 0755); err != nil {
+		return fmt.Errorf("cannot create target dir: %w", err)
+	}
+	return nil
+}
+
 func handleRenameFileWithOptions(oldPath, newPath string, overwrite bool, targetConn string, conn botTransport) {
 	absOld, err := sanitizePath(oldPath)
 	if err != nil {
@@ -2029,42 +2087,15 @@ func handleRenameFileWithOptions(oldPath, newPath string, overwrite bool, target
 		return
 	}
 
-	oldInfo, err := os.Stat(absOld)
-	if err != nil {
-		conn.WriteJSON(map[string]interface{}{
+	if err := prepareRenamePaths(absOld, absNew, overwrite); err != nil {
+		errMsg := map[string]interface{}{
 			"type": "control", "action": "fm_error",
-			"target_conn": targetConn, "message": fmt.Sprintf("source not found: %v", err),
-		})
-		return
-	}
-
-	if newInfo, err := os.Stat(absNew); err == nil {
-		// Allow case-only renames on case-insensitive filesystems (os.SameFile == true),
-		// but refuse silently clobbering a distinct existing destination unless overwrite is requested.
-		if !os.SameFile(oldInfo, newInfo) && !overwrite {
-			conn.WriteJSON(map[string]interface{}{
-				"type": "control", "action": "fm_error", "code": "EEXIST",
-				"target_conn": targetConn,
-				"message":     fmt.Sprintf("destination already exists: %s", filepath.Base(absNew)),
-			})
-			return
+			"target_conn": targetConn, "message": err.Error(),
 		}
-	} else if !os.IsNotExist(err) {
-		conn.WriteJSON(map[string]interface{}{
-			"type": "control", "action": "fm_error",
-			"target_conn": targetConn,
-			"message":     fmt.Sprintf("cannot check destination: %v", err),
-		})
-		return
-	}
-
-	// Ensure target parent exists
-	if err := os.MkdirAll(filepath.Dir(absNew), 0755); err != nil {
-		conn.WriteJSON(map[string]interface{}{
-			"type": "control", "action": "fm_error",
-			"target_conn": targetConn,
-			"message":     fmt.Sprintf("cannot create target dir: %v", err),
-		})
+		if errors.Is(err, errRenameDestExists) {
+			errMsg["code"] = "EEXIST"
+		}
+		conn.WriteJSON(errMsg)
 		return
 	}
 

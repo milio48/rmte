@@ -771,21 +771,23 @@ func (pc *pollClient) Close() error {
 }
 
 type hostAuthResp struct {
-	Type           string `json:"type"`
-	SessionID      string `json:"session_id"`
-	Message        string `json:"message"`
-	WebPath        string `json:"web_path"`
-	WSPath         string `json:"ws_path"`
-	NoWeb          bool   `json:"no_web"`
-	NoCLI          bool   `json:"no_cli"`
-	PreviewEnabled bool   `json:"preview_enabled"`
-	ProxySecret    string `json:"proxy_secret"`
-	WSProxyPath    string `json:"ws_proxy_path"`
-	ClampedBuffer  int    `json:"clamped_buffer"`
-	HostInstanceID string `json:"host_instance_id"`
-	ConnID         string `json:"conn_id"`
-	PollToken      string `json:"poll_token"`
-	WaitMaxSeconds int    `json:"wait_max_seconds"`
+	Type                string `json:"type"`
+	SessionID           string `json:"session_id"`
+	Message             string `json:"message"`
+	WebPath             string `json:"web_path"`
+	WSPath              string `json:"ws_path"`
+	NoWeb               bool   `json:"no_web"`
+	NoCLI               bool   `json:"no_cli"`
+	PreviewEnabled      bool   `json:"preview_enabled"`
+	ProxySecret         string `json:"proxy_secret"`
+	WSProxyPath         string `json:"ws_proxy_path"`
+	ClampedBuffer       int    `json:"clamped_buffer"`
+	HostInstanceID      string `json:"host_instance_id"`
+	ConnID              string `json:"conn_id"`
+	PollToken           string `json:"poll_token"`
+	WaitMaxSeconds      int    `json:"wait_max_seconds"`
+	MCPPlaintextEnabled bool   `json:"mcp_plaintext_enabled"`
+	MCPPlaintextPath    string `json:"mcp_plaintext_path"`
 }
 
 func encodePollBatch(frames []pollClientMsg) []byte {
@@ -868,7 +870,7 @@ func connectHostPollClient(opts HostOptions, sessionID, authToken, hostInstanceI
 	transport.TLSClientConfig = buildTLSConfig(opts.Insecure)
 	httpClient := &http.Client{Transport: transport}
 
-	authBody, err := json.Marshal(map[string]interface{}{
+	authPayload := map[string]interface{}{
 		"type":             "auth",
 		"role":             "host",
 		"session_id":       sessionID,
@@ -878,7 +880,13 @@ func connectHostPollClient(opts HostOptions, sessionID, authToken, hostInstanceI
 		"buffer":           opts.Buffer,
 		"host_instance_id": hostInstanceID,
 		"transport":        "poll",
-	})
+	}
+	if st := getHostMCPPlaintextState(); opts.MCPHTTPPlaintext && st.Enabled {
+		authPayload["mcp_plaintext"] = true
+		authPayload["mcp_id"] = st.MCPID
+		authPayload["mcp_token_hash"] = st.TokenHash
+	}
+	authBody, err := json.Marshal(authPayload)
 	if err != nil {
 		return nil, hostAuthResp{}, err
 	}

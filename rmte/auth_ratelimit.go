@@ -49,7 +49,7 @@ type sessionAuthIPWindow struct {
 	fails int
 }
 
-var sessionAuthLimiter = struct {
+type scopedAuthLimiter struct {
 	mu          sync.Mutex
 	byKey       map[sessionAuthKey]*sessionAuthState
 	byIP        map[string]*sessionAuthIPWindow
@@ -57,37 +57,46 @@ var sessionAuthLimiter = struct {
 	globalFails int
 	maxKeys     int
 	maxIPs      int
-}{
-	byKey:   map[sessionAuthKey]*sessionAuthState{},
-	byIP:    map[string]*sessionAuthIPWindow{},
-	maxKeys: sessionAuthMaxTrackedKeys,
-	maxIPs:  sessionAuthMaxTrackedIPs,
 }
+
+func newScopedAuthLimiter() *scopedAuthLimiter {
+	return &scopedAuthLimiter{
+		byKey:   map[sessionAuthKey]*sessionAuthState{},
+		byIP:    map[string]*sessionAuthIPWindow{},
+		maxKeys: sessionAuthMaxTrackedKeys,
+		maxIPs:  sessionAuthMaxTrackedIPs,
+	}
+}
+
+var (
+	sessionAuthLimiter = newScopedAuthLimiter()
+	mcpAuthLimiter     = newScopedAuthLimiter()
+)
 
 func normalizeSessionAuthID(sessionID string) string {
 	return strings.ToLower(strings.TrimSpace(sessionID))
 }
 
-func rollSessionAuthGlobalWindowLocked(now time.Time) {
-	if now.Sub(sessionAuthLimiter.globalStart) >= time.Minute {
-		sessionAuthLimiter.globalStart, sessionAuthLimiter.globalFails = now, 0
+func (l *scopedAuthLimiter) rollGlobalWindowLocked(now time.Time) {
+	if now.Sub(l.globalStart) >= time.Minute {
+		l.globalStart, l.globalFails = now, 0
 	}
 }
 
-func evictIPWindowLocked(now time.Time) {
-	for k, w := range sessionAuthLimiter.byIP {
+func (l *scopedAuthLimiter) evictIPWindowLocked(now time.Time) {
+	for k, w := range l.byIP {
 		if now.Sub(w.start) >= time.Minute {
-			delete(sessionAuthLimiter.byIP, k)
+			delete(l.byIP, k)
 		}
 	}
-	if len(sessionAuthLimiter.byIP) < sessionAuthLimiter.maxIPs {
+	if len(l.byIP) < l.maxIPs {
 		return
 	}
 	// Evict only the single oldest IP window rather than wiping active scan budgets.
 	var oldestKey string
 	var oldestStart time.Time
 	first := true
-	for k, w := range sessionAuthLimiter.byIP {
+	for k, w := range l.byIP {
 		if first || w.start.Before(oldestStart) {
 			oldestKey = k
 			oldestStart = w.start
@@ -95,20 +104,20 @@ func evictIPWindowLocked(now time.Time) {
 		}
 	}
 	if !first {
-		delete(sessionAuthLimiter.byIP, oldestKey)
+		delete(l.byIP, oldestKey)
 	}
 }
 
-func evictAuthKeyLocked(now time.Time) {
+func (l *scopedAuthLimiter) evictAuthKeyLocked(now time.Time) {
 	// Only prune entries genuinely older than the forget window (do NOT prune
 	// merely because now.After(st.until), which would reset 1..4 failure counts
 	// or recently expired lockouts).
-	for k, st := range sessionAuthLimiter.byKey {
+	for k, st := range l.byKey {
 		if now.Sub(st.last) > sessionAuthForgetAfter {
-			delete(sessionAuthLimiter.byKey, k)
+			delete(l.byKey, k)
 		}
 	}
-	if len(sessionAuthLimiter.byKey) < sessionAuthLimiter.maxKeys {
+	if len(l.byKey) < l.maxKeys {
 		return
 	}
 	// Prefer evicting the oldest currently-unlocked entry; fall back to the
@@ -116,7 +125,7 @@ func evictAuthKeyLocked(now time.Time) {
 	var oldestUnlockedKey, oldestAnyKey sessionAuthKey
 	var oldestUnlockedLast, oldestAnyLast time.Time
 	hasUnlocked, hasAny := false, false
-	for k, st := range sessionAuthLimiter.byKey {
+	for k, st := range l.byKey {
 		if !hasAny || st.last.Before(oldestAnyLast) {
 			oldestAnyKey = k
 			oldestAnyLast = st.last
@@ -131,68 +140,66 @@ func evictAuthKeyLocked(now time.Time) {
 		}
 	}
 	if hasUnlocked {
-		delete(sessionAuthLimiter.byKey, oldestUnlockedKey)
+		delete(l.byKey, oldestUnlockedKey)
 	} else if hasAny {
-		delete(sessionAuthLimiter.byKey, oldestAnyKey)
+		delete(l.byKey, oldestAnyKey)
 	}
 }
 
-// sessionAuthAllowed reports whether (ip, sessionID) may attempt session auth
-// now, and if not, how long until the active limit clears.
-func sessionAuthAllowed(ip, sessionID string, now time.Time) (bool, time.Duration) {
-	key := sessionAuthKey{ip: ip, sessionID: normalizeSessionAuthID(sessionID)}
+func (l *scopedAuthLimiter) allowed(ip, keyID string, now time.Time) (bool, time.Duration) {
+	key := sessionAuthKey{ip: ip, sessionID: normalizeSessionAuthID(keyID)}
 
-	sessionAuthLimiter.mu.Lock()
-	defer sessionAuthLimiter.mu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
-	rollSessionAuthGlobalWindowLocked(now)
-	if sessionAuthLimiter.globalFails >= sessionAuthGlobalPerMin {
-		return false, sessionAuthLimiter.globalStart.Add(time.Minute).Sub(now)
+	l.rollGlobalWindowLocked(now)
+	if l.globalFails >= sessionAuthGlobalPerMin {
+		return false, l.globalStart.Add(time.Minute).Sub(now)
 	}
-	if w := sessionAuthLimiter.byIP[ip]; w != nil {
+	if w := l.byIP[ip]; w != nil {
 		if now.Sub(w.start) >= time.Minute {
-			delete(sessionAuthLimiter.byIP, ip)
+			delete(l.byIP, ip)
 		} else if w.fails >= sessionAuthIPPerMin {
 			return false, w.start.Add(time.Minute).Sub(now)
 		}
 	}
-	if st := sessionAuthLimiter.byKey[key]; st != nil && now.Before(st.until) {
+	if st := l.byKey[key]; st != nil && now.Before(st.until) {
 		return false, st.until.Sub(now)
 	}
 	return true, 0
 }
 
-func sessionAuthFailed(ip, sessionID string, now time.Time) {
-	key := sessionAuthKey{ip: ip, sessionID: normalizeSessionAuthID(sessionID)}
+func (l *scopedAuthLimiter) failed(ip, keyID string, now time.Time) {
+	key := sessionAuthKey{ip: ip, sessionID: normalizeSessionAuthID(keyID)}
 
-	sessionAuthLimiter.mu.Lock()
-	defer sessionAuthLimiter.mu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
-	rollSessionAuthGlobalWindowLocked(now)
-	sessionAuthLimiter.globalFails++
+	l.rollGlobalWindowLocked(now)
+	l.globalFails++
 
 	// Update per-IP 1-minute window.
-	w := sessionAuthLimiter.byIP[ip]
+	w := l.byIP[ip]
 	if w == nil {
-		if len(sessionAuthLimiter.byIP) >= sessionAuthLimiter.maxIPs {
-			evictIPWindowLocked(now)
+		if len(l.byIP) >= l.maxIPs {
+			l.evictIPWindowLocked(now)
 		}
 		w = &sessionAuthIPWindow{start: now}
-		sessionAuthLimiter.byIP[ip] = w
+		l.byIP[ip] = w
 	} else if now.Sub(w.start) >= time.Minute {
 		w.start = now
 		w.fails = 0
 	}
 	w.fails++
 
-	// Update per-(ip, sessionID) exponential backoff state.
-	st := sessionAuthLimiter.byKey[key]
+	// Update per-(ip, keyID) exponential backoff state.
+	st := l.byKey[key]
 	if st == nil {
-		if len(sessionAuthLimiter.byKey) >= sessionAuthLimiter.maxKeys {
-			evictAuthKeyLocked(now)
+		if len(l.byKey) >= l.maxKeys {
+			l.evictAuthKeyLocked(now)
 		}
 		st = &sessionAuthState{}
-		sessionAuthLimiter.byKey[key] = st
+		l.byKey[key] = st
 	}
 	if !st.last.IsZero() && now.Sub(st.last) > sessionAuthForgetAfter {
 		st.failures = 0
@@ -206,22 +213,58 @@ func sessionAuthFailed(ip, sessionID string, now time.Time) {
 	}
 }
 
+func (l *scopedAuthLimiter) succeeded(ip, keyID string) {
+	key := sessionAuthKey{ip: ip, sessionID: normalizeSessionAuthID(keyID)}
+	l.mu.Lock()
+	delete(l.byKey, key)
+	l.mu.Unlock()
+}
+
+func (l *scopedAuthLimiter) reset() {
+	l.mu.Lock()
+	l.byKey = map[sessionAuthKey]*sessionAuthState{}
+	l.byIP = map[string]*sessionAuthIPWindow{}
+	l.globalStart, l.globalFails = time.Time{}, 0
+	l.maxKeys = sessionAuthMaxTrackedKeys
+	l.maxIPs = sessionAuthMaxTrackedIPs
+	l.mu.Unlock()
+}
+
+// sessionAuthAllowed reports whether (ip, sessionID) may attempt session auth
+// now, and if not, how long until the active limit clears.
+func sessionAuthAllowed(ip, sessionID string, now time.Time) (bool, time.Duration) {
+	return sessionAuthLimiter.allowed(ip, sessionID, now)
+}
+
+func sessionAuthFailed(ip, sessionID string, now time.Time) {
+	sessionAuthLimiter.failed(ip, sessionID, now)
+}
+
 // sessionAuthSucceeded clears per-(ip, sessionID) backoff after a valid auth.
 // It intentionally does not reset per-IP or global failure windows so an
 // attacker cannot clear a scan budget by logging into their own session.
 func sessionAuthSucceeded(ip, sessionID string) {
-	key := sessionAuthKey{ip: ip, sessionID: normalizeSessionAuthID(sessionID)}
-	sessionAuthLimiter.mu.Lock()
-	delete(sessionAuthLimiter.byKey, key)
-	sessionAuthLimiter.mu.Unlock()
+	sessionAuthLimiter.succeeded(ip, sessionID)
 }
 
 func resetSessionAuthLimiter() {
-	sessionAuthLimiter.mu.Lock()
-	sessionAuthLimiter.byKey = map[sessionAuthKey]*sessionAuthState{}
-	sessionAuthLimiter.byIP = map[string]*sessionAuthIPWindow{}
-	sessionAuthLimiter.globalStart, sessionAuthLimiter.globalFails = time.Time{}, 0
-	sessionAuthLimiter.maxKeys = sessionAuthMaxTrackedKeys
-	sessionAuthLimiter.maxIPs = sessionAuthMaxTrackedIPs
-	sessionAuthLimiter.mu.Unlock()
+	sessionAuthLimiter.reset()
+}
+
+// Separate limiter for /mcp-plaintext probes so MCP token sprays never burn the
+// global E2EE session auth quota.
+func mcpAuthAllowed(ip, mcpID string, now time.Time) (bool, time.Duration) {
+	return mcpAuthLimiter.allowed(ip, mcpID, now)
+}
+
+func mcpAuthFailed(ip, mcpID string, now time.Time) {
+	mcpAuthLimiter.failed(ip, mcpID, now)
+}
+
+func mcpAuthSucceeded(ip, mcpID string) {
+	mcpAuthLimiter.succeeded(ip, mcpID)
+}
+
+func resetMCPAuthLimiter() {
+	mcpAuthLimiter.reset()
 }

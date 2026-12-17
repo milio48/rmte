@@ -391,6 +391,43 @@
                     </div>
                     <span class="share-hint">Execute remote commands without opening a terminal window. Host requires <code>--allow-exec</code> (POSIX quoting).</span>
                 </div>
+                <div class="share-section share-mcp-http-section" style="margin-top: 16px;">
+                    <div class="share-mcp-http-head">
+                        <label class="share-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ui-icon" style="margin-right:5px;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Remote MCP HTTP (Gemini Web / Claude Web)</label>
+                        <span id="share-mcp-http-badge" class="share-mcp-badge share-mcp-badge-off">Disabled</span>
+                    </div>
+                    <div id="share-mcp-http-disabled" class="share-mcp-disabled-box">
+                        Opt-in endpoint is off for this session. Restart host with <code>--mcp-http-plaintext</code> (read-only default; add <code>--mcp-http-write</code> or <code>--allow-exec</code> as needed) to enable browser-based AI connectors.
+                    </div>
+                    <div id="share-mcp-http-active" style="display:none;">
+                        <div id="share-mcp-http-warning" class="share-mcp-warning">
+                            <strong>Plaintext at relay:</strong> the relay can read and modify MCP requests and responses on this channel. Only use with a trusted relay (never on untrusted community relays).
+                        </div>
+                        <div class="share-mcp-subblock">
+                            <span class="share-sublabel">Recommended — Per-Session Bearer (token stays out of chat history)</span>
+                            <div class="share-input-group">
+                                <input type="text" id="share-mcp-http-url" readonly spellcheck="false" class="share-input share-mcp" onclick="this.select()" aria-label="Per-session MCP HTTP URL">
+                                <button id="copy-mcp-http-url-btn" class="share-copy-btn" onclick="copyMcpHttpField('share-mcp-http-url','copy-mcp-http-url-btn')"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ui-icon"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span>Copy</span></button>
+                            </div>
+                            <div class="share-input-group" style="margin-top: 6px;">
+                                <input type="text" id="share-mcp-http-bearer" readonly spellcheck="false" class="share-input share-cli" onclick="this.select()" aria-label="Bearer Authorization header">
+                                <button id="copy-mcp-http-bearer-btn" class="share-copy-btn" onclick="copyMcpHttpField('share-mcp-http-bearer','copy-mcp-http-bearer-btn')"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ui-icon"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span>Copy</span></button>
+                            </div>
+                        </div>
+                        <div class="share-mcp-subblock" style="margin-top: 10px;">
+                            <span class="share-sublabel">Convenience — Static 1-URL Multi-Session (token appears in chat history; prefer short TTL)</span>
+                            <div class="share-input-group">
+                                <input type="text" id="share-mcp-http-static-url" readonly spellcheck="false" class="share-input share-mcp" onclick="this.select()" aria-label="Static MCP HTTP URL">
+                                <button id="copy-mcp-http-static-url-btn" class="share-copy-btn" onclick="copyMcpHttpField('share-mcp-http-static-url','copy-mcp-http-static-url-btn')"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ui-icon"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span>Copy</span></button>
+                            </div>
+                            <div class="share-input-group" style="margin-top: 6px;">
+                                <input type="text" id="share-mcp-http-composite" readonly spellcheck="false" class="share-input share-exec" onclick="this.select()" aria-label="Composite MCP token">
+                                <button id="copy-mcp-http-composite-btn" class="share-copy-btn" onclick="copyMcpHttpField('share-mcp-http-composite','copy-mcp-http-composite-btn')"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ui-icon"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span>Copy</span></button>
+                            </div>
+                        </div>
+                        <span id="share-mcp-http-meta" class="share-hint"></span>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
