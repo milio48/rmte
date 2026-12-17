@@ -17,11 +17,21 @@ RMTE is a single-binary Go remote terminal relay, lightweight Cloud IDE, and AI 
 
 ### Clean / Ephemeral Run (No Local Install)
 Run directly in a temporary directory without leaving a binary behind:
+
+**Linux & macOS:**
 ```bash
 curl -sSf https://rmte.biz.id/install.sh | sh -s run
 
 # Or run detached in the background (-q):
 curl -sSf https://rmte.biz.id/install.sh | sh -s run -q
+```
+
+**Windows (PowerShell):**
+```powershell
+& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) run
+
+# Or run detached in the background (-q):
+& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) run -q
 ```
 
 ### Install Globally or Download to Current Directory
