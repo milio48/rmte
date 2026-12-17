@@ -254,7 +254,7 @@ func setHostOptions(opts HostOptions) {
 	currentHostOptionsMu.Unlock()
 }
 
-func eventLogCandidateDirsFor(exePath, resolvedExe, cacheDir, tempDir string) []string {
+func eventLogCandidateDirsFor(exePath, resolvedExe, cacheDir string) []string {
 	var dirs []string
 	seen := make(map[string]struct{})
 	appendUnique := func(dir string) {
@@ -276,9 +276,10 @@ func eventLogCandidateDirsFor(exePath, resolvedExe, cacheDir, tempDir string) []
 	if cacheDir != "" {
 		appendUnique(filepath.Join(cacheDir, "rmte", "logs"))
 	}
-	if tempDir != "" {
-		appendUnique(tempDir)
-	}
+	// Intentionally do not fall back to shared os.TempDir() root with a
+	// predictable filename (avoids local symlink pre-creation attacks on
+	// multi-user systems). If both portable exe dir and UserCacheDir fail,
+	// host continues running without an audit log file.
 	return dirs
 }
 
@@ -297,11 +298,15 @@ func eventLogCandidateDirs() []string {
 	if err != nil {
 		cacheDir = ""
 	}
-	return eventLogCandidateDirsFor(exePath, resolvedExe, cacheDir, os.TempDir())
+	return eventLogCandidateDirsFor(exePath, resolvedExe, cacheDir)
 }
 
 func openEventLogInDirs(sessionID string, dirs []string) (*os.File, string, error) {
-	fileName := fmt.Sprintf("rmte-%s.log", sessionID)
+	normID := normalizeSessionID(sessionID)
+	if err := validateSessionID(normID); err != nil {
+		return nil, "", fmt.Errorf("invalid session ID for event log: %w", err)
+	}
+	fileName := fmt.Sprintf("rmte-%s.log", normID)
 	var lastErr error
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -314,6 +319,9 @@ func openEventLogInDirs(sessionID string, dirs []string) (*os.File, string, erro
 			lastErr = err
 			continue
 		}
+		// Tighten pre-existing log files created with 0644 in earlier versions.
+		// Ignore errors on Windows where POSIX permission bits do not apply.
+		_ = f.Chmod(0600)
 		return f, logPath, nil
 	}
 	if lastErr == nil {
@@ -1054,6 +1062,13 @@ func dialAndAuthHostWS(opts HostOptions, sessionID, authToken, hostInstanceID st
 		}
 		return nil, hostAuthResp{}, fmt.Errorf("relay rejected host: %s", msg)
 	}
+	expectedID := normalizeSessionID(sessionID)
+	returnedID := normalizeSessionID(authResp.SessionID)
+	if returnedID == "" || returnedID != expectedID {
+		_ = conn.Close()
+		return nil, hostAuthResp{}, fmt.Errorf("relay returned mismatched session_id (got %q, expected %q)", authResp.SessionID, sessionID)
+	}
+	authResp.SessionID = expectedID
 	return conn, authResp, nil
 }
 
@@ -1110,7 +1125,8 @@ func isTerminalHostReconnectError(err error) bool {
 		strings.Contains(lower, "already in use") ||
 		strings.Contains(lower, "too many failed attempts") ||
 		strings.Contains(lower, "standalone mode") ||
-		strings.Contains(lower, "banned")
+		strings.Contains(lower, "banned") ||
+		strings.Contains(lower, "mismatched session_id")
 }
 
 func reconnectToRelay(opts HostOptions, sessionID, transportMode string, timeout time.Duration) (botTransport, hostAuthResp, string, error) {

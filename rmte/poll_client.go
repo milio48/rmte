@@ -941,6 +941,13 @@ func connectHostPollClient(opts HostOptions, sessionID, authToken, hostInstanceI
 		transport.CloseIdleConnections()
 		return nil, hostAuthResp{}, fmt.Errorf("unexpected HTTPS polling auth response from %s", authURL)
 	}
+	expectedID := normalizeSessionID(sessionID)
+	returnedID := normalizeSessionID(authResp.SessionID)
+	if returnedID == "" || returnedID != expectedID {
+		transport.CloseIdleConnections()
+		return nil, hostAuthResp{}, fmt.Errorf("relay returned mismatched session_id (got %q, expected %q)", authResp.SessionID, sessionID)
+	}
+	authResp.SessionID = expectedID
 
 	waitMax := authResp.WaitMaxSeconds
 	if waitMax <= 0 {

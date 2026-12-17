@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 )
 
@@ -82,14 +83,31 @@ func decryptLocalData(data []byte) ([]byte, error) {
 	return gcm.Open(nil, nonce, ciphertext, nil)
 }
 
+func safeMetaFilename(sessionID string) (string, error) {
+	normID := normalizeSessionID(sessionID)
+	if err := validateSessionID(normID); err != nil {
+		return "", fmt.Errorf("invalid session ID for metadata: %w", err)
+	}
+	return fmt.Sprintf("rmte-%s.meta", normID), nil
+}
+
 func metaFilename(sessionID string) string {
-	return fmt.Sprintf("rmte-%s.meta", sessionID)
+	filename, err := safeMetaFilename(sessionID)
+	if err != nil {
+		return ""
+	}
+	return filename
 }
 
 // saveSessionMeta encrypts and writes session parameters to a restricted-permission file.
 func saveSessionMeta(meta SessionMeta) error {
 	if meta.SessionID == "" {
 		return nil
+	}
+	filename, err := safeMetaFilename(meta.SessionID)
+	if err != nil {
+		log.Printf("[Meta] Refusing to save session metadata: %v", err)
+		return err
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -99,12 +117,15 @@ func saveSessionMeta(meta SessionMeta) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(metaFilename(meta.SessionID), encrypted, 0600)
+	return os.WriteFile(filename, encrypted, 0600)
 }
 
 // loadSessionMeta reads and decrypts session parameters for a given session ID.
 func loadSessionMeta(sessionID string) (*SessionMeta, error) {
-	filename := metaFilename(sessionID)
+	filename, err := safeMetaFilename(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, err
@@ -125,5 +146,10 @@ func removeSessionMeta(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	_ = os.Remove(metaFilename(sessionID))
+	filename, err := safeMetaFilename(sessionID)
+	if err != nil {
+		log.Printf("[Meta] Refusing to remove session metadata: %v", err)
+		return
+	}
+	_ = os.Remove(filename)
 }

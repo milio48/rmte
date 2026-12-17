@@ -718,7 +718,7 @@ func TestStopByTargetErrorsOnMissingPIDAndWorksAcrossCwd(t *testing.T) {
 	if err := os.Chdir(dirA); err != nil {
 		t.Fatal(err)
 	}
-	const fakeSession = "stopcrosswdtest"
+	const fakeSession = "stopcwd01"
 	const deadPID = 99999998
 	writeSessionPidFiles(fakeSession, deadPID)
 	t.Cleanup(func() { removeSessionPidFiles(fakeSession, deadPID) })
@@ -944,15 +944,13 @@ func TestByteCoalescerOversizedPushAndClose(t *testing.T) {
 func TestEventLogCandidateDirs(t *testing.T) {
 	root := t.TempDir()
 	cacheDir := filepath.Join(root, "cache")
-	tempDir := filepath.Join(root, "tmp")
 
-	// Portable binary keeps its own directory first.
+	// Portable binary keeps its own directory first, then cache dir (no TempDir root).
 	portableExe := filepath.Join(root, "portable", "rmte")
-	gotPortable := eventLogCandidateDirsFor(portableExe, portableExe, cacheDir, tempDir)
+	gotPortable := eventLogCandidateDirsFor(portableExe, portableExe, cacheDir)
 	wantPortable := []string{
 		filepath.Join(root, "portable"),
 		filepath.Join(cacheDir, "rmte", "logs"),
-		tempDir,
 	}
 	if len(gotPortable) != len(wantPortable) {
 		t.Fatalf("portable candidates = %v; want %v", gotPortable, wantPortable)
@@ -963,12 +961,11 @@ func TestEventLogCandidateDirs(t *testing.T) {
 		}
 	}
 
-	// Direct npm install path skips node_modules/rmte/...
-	npmExe := filepath.Join(root, "node_modules", "rmte", "vendor", "rmte")
-	gotNpm := eventLogCandidateDirsFor(npmExe, npmExe, cacheDir, tempDir)
+	// Direct npm install path skips node_modules/@milio48/rmte/... (and node_modules/rmte/...) and writes to cache dir only.
+	npmExe := filepath.Join(root, "node_modules", "@milio48", "rmte", "vendor", "rmte")
+	gotNpm := eventLogCandidateDirsFor(npmExe, npmExe, cacheDir)
 	wantNpm := []string{
 		filepath.Join(cacheDir, "rmte", "logs"),
-		tempDir,
 	}
 	if len(gotNpm) != len(wantNpm) {
 		t.Fatalf("npm candidates = %v; want %v", gotNpm, wantNpm)
@@ -981,13 +978,20 @@ func TestEventLogCandidateDirs(t *testing.T) {
 
 	// Symlink pointing into node_modules/rmte/... also skips executable dir.
 	symlinkExe := filepath.Join(root, "bin", "rmte")
-	gotSymlink := eventLogCandidateDirsFor(symlinkExe, npmExe, cacheDir, tempDir)
+	gotSymlink := eventLogCandidateDirsFor(symlinkExe, npmExe, cacheDir)
 	if len(gotSymlink) != len(wantNpm) {
 		t.Fatalf("symlinked npm candidates = %v; want %v", gotSymlink, wantNpm)
 	}
 	for i := range wantNpm {
 		if gotSymlink[i] != wantNpm[i] {
 			t.Errorf("symlink[%d] = %q; want %q", i, gotSymlink[i], wantNpm[i])
+		}
+	}
+
+	// Verify os.TempDir() root is never included as a fallback candidate.
+	for _, d := range eventLogCandidateDirs() {
+		if filepath.Clean(d) == filepath.Clean(os.TempDir()) {
+			t.Errorf("eventLogCandidateDirs() must not include shared TempDir root %q", d)
 		}
 	}
 }
@@ -1016,7 +1020,56 @@ func TestOpenEventLogInDirsFallbackAndPerms(t *testing.T) {
 			t.Fatalf("stat %q: %v", logPath, err)
 		}
 		if perm := info.Mode().Perm(); perm != 0600 {
-			t.Errorf("log file perm = %#o; want 0600", perm)
+			t.Errorf("new log file perm = %#o; want 0600", perm)
+		}
+	}
+
+	// Pre-existing 0644 log file must be tightened to 0600 on open.
+	legacyDir := filepath.Join(root, "legacy")
+	if err := os.MkdirAll(legacyDir, 0755); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	legacyPath := filepath.Join(legacyDir, "rmte-old01.log")
+	if err := os.WriteFile(legacyPath, []byte("old-entry\n"), 0644); err != nil {
+		t.Fatalf("write legacy log: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(legacyPath, 0644); err != nil {
+			t.Fatalf("chmod legacy log 0644: %v", err)
+		}
+	}
+	fLegacy, gotLegacyPath, err := openEventLogInDirs("old01", []string{legacyDir})
+	if err != nil {
+		t.Fatalf("openEventLogInDirs on legacy file failed: %v", err)
+	}
+	defer fLegacy.Close()
+	if gotLegacyPath != legacyPath {
+		t.Errorf("legacy path = %q; want %q", gotLegacyPath, legacyPath)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(legacyPath)
+		if err != nil {
+			t.Fatalf("stat legacy %q: %v", legacyPath, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Errorf("tightened legacy log file perm = %#o; want 0600", perm)
+		}
+	}
+
+	// Read-only executable directory falls back to cache dir (non-root Unix).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		roDir := filepath.Join(root, "readonly-exe")
+		if err := os.MkdirAll(roDir, 0500); err != nil {
+			t.Fatalf("mkdir roDir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0700) })
+		fRO, roPath, err := openEventLogInDirs("ro01", []string{roDir, fallbackDir})
+		if err != nil {
+			t.Fatalf("openEventLogInDirs read-only fallback failed: %v", err)
+		}
+		defer fRO.Close()
+		if roPath != filepath.Join(fallbackDir, "rmte-ro01.log") {
+			t.Errorf("read-only fallback path = %q; want %q", roPath, filepath.Join(fallbackDir, "rmte-ro01.log"))
 		}
 	}
 
@@ -1026,5 +1079,187 @@ func TestOpenEventLogInDirsFallbackAndPerms(t *testing.T) {
 			f2.Close()
 		}
 		t.Fatalf("expected error when all candidate dirs fail")
+	}
+}
+
+func TestSessionFileConstructorsRejectInvalidSessionIDs(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "nested", "work")
+	if err := os.MkdirAll(workDir, 0700); err != nil {
+		t.Fatalf("mkdir workDir: %v", err)
+	}
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+
+	invalidIDs := []string{
+		"a/../../evil",
+		"../evil",
+		"bad_id",
+		"toolongsessionid",
+		"a\\..\\evil",
+	}
+
+	for _, badID := range invalidIDs {
+		if f, _, err := openEventLogInDirs(badID, []string{workDir}); err == nil {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Errorf("openEventLogInDirs(%q) succeeded; want error", badID)
+		}
+
+		if got := metaFilename(badID); got != "" {
+			t.Errorf("metaFilename(%q) = %q; want empty string", badID, got)
+		}
+		if err := saveSessionMeta(SessionMeta{SessionID: badID, PID: os.Getpid()}); err == nil {
+			t.Errorf("saveSessionMeta(%q) succeeded; want error", badID)
+		}
+		if _, err := loadSessionMeta(badID); err == nil {
+			t.Errorf("loadSessionMeta(%q) succeeded; want error", badID)
+		}
+		removeSessionMeta(badID)
+
+		writeSessionPidFiles(badID, os.Getpid())
+		removeSessionPidFiles(badID, os.Getpid())
+	}
+
+	// Confirm no stray files were created anywhere under root.
+	var created []string
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr == nil && !info.IsDir() {
+			created = append(created, path)
+		}
+		return nil
+	})
+	if len(created) > 0 {
+		t.Fatalf("unexpected files created for invalid session IDs: %v", created)
+	}
+}
+
+func TestHostAuthRejectsMismatchedSessionIDWSAndNoPollFallback(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	var pollHitsMu sync.Mutex
+	pollHits := 0
+
+	cases := []struct {
+		name            string
+		returnedSession string
+	}{
+		{"traversal", "a/../../evil"},
+		{"different_valid", "other99"},
+		{"empty", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pollHitsMu.Lock()
+			pollHits = 0
+			pollHitsMu.Unlock()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/poll/") {
+					pollHitsMu.Lock()
+					pollHits++
+					pollHitsMu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"type":       "auth_success",
+						"session_id": "abc123",
+						"conn_id":    "c1",
+						"poll_token": "tok1",
+					})
+					return
+				}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				var req map[string]any
+				if err := conn.ReadJSON(&req); err != nil {
+					return
+				}
+				_ = conn.WriteJSON(map[string]any{
+					"type":       "auth_success",
+					"session_id": tc.returnedSession,
+				})
+			}))
+			defer srv.Close()
+
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+			opts := HostOptions{DialURL: wsURL}
+
+			// Direct WS auth must reject mismatch with terminal (non-errWSHandshake) error.
+			conn, _, err := dialAndAuthHostWS(opts, "abc123", "tok", "inst1", 2*time.Second)
+			if err == nil {
+				_ = conn.Close()
+				t.Fatalf("dialAndAuthHostWS succeeded for returned session %q; want mismatch error", tc.returnedSession)
+			}
+			if !strings.Contains(err.Error(), "mismatched session_id") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if errors.Is(err, errWSHandshake) {
+				t.Fatalf("mismatch error must not wrap errWSHandshake: %v", err)
+			}
+			if !isTerminalHostReconnectError(err) {
+				t.Fatalf("mismatch error must be treated as terminal on reconnect: %v", err)
+			}
+
+			// Auto transport must NOT fall back to HTTPS polling on WS session_id mismatch.
+			conn2, _, _, err2 := dialAndAuthHost(opts, "abc123", "tok", "inst1", pollTransportAuto)
+			if err2 == nil {
+				_ = conn2.Close()
+				t.Fatalf("dialAndAuthHost(auto) succeeded; want mismatch error")
+			}
+			pollHitsMu.Lock()
+			gotPollHits := pollHits
+			pollHitsMu.Unlock()
+			if gotPollHits != 0 {
+				t.Fatalf("dialAndAuthHost(auto) fell back to HTTPS polling (%d hits) after WS session_id mismatch", gotPollHits)
+			}
+		})
+	}
+}
+
+func TestHostAuthRejectsMismatchedSessionIDPolling(t *testing.T) {
+	cases := []struct {
+		name            string
+		returnedSession string
+	}{
+		{"traversal", "a/../../evil"},
+		{"different_valid", "other99"},
+		{"empty", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"type":       "auth_success",
+					"session_id": tc.returnedSession,
+					"conn_id":    "c1",
+					"poll_token": "tok1",
+				})
+			}))
+			defer srv.Close()
+
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+			opts := HostOptions{DialURL: wsURL}
+
+			conn, _, err := connectHostPollClient(opts, "abc123", "tok", "inst1")
+			if err == nil {
+				_ = conn.Close()
+				t.Fatalf("connectHostPollClient succeeded for returned session %q; want mismatch error", tc.returnedSession)
+			}
+			if !strings.Contains(err.Error(), "mismatched session_id") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,18 +22,28 @@ func writeSessionPidFiles(sessionID string, pid int) {
 	if sessionID == "" || pid <= 0 {
 		return
 	}
+	normID := normalizeSessionID(sessionID)
+	if err := validateSessionID(normID); err != nil {
+		log.Printf("[Daemon] Refusing to write PID file for invalid session ID %q: %v", sessionID, err)
+		return
+	}
 	payload := []byte(strconv.Itoa(pid))
-	_ = os.WriteFile(fmt.Sprintf("rmte-%s.pid", sessionID), payload, 0644)
+	_ = os.WriteFile(fmt.Sprintf("rmte-%s.pid", normID), payload, 0644)
 	globalDir := os.TempDir()
-	_ = os.WriteFile(filepath.Join(globalDir, fmt.Sprintf("rmte-%s.pid", normalizeSessionID(sessionID))), payload, 0644)
+	_ = os.WriteFile(filepath.Join(globalDir, fmt.Sprintf("rmte-%s.pid", normID)), payload, 0644)
 }
 
 func removeSessionPidFiles(sessionID string, pid int) {
 	if sessionID == "" {
 		return
 	}
-	removeFileIfOwnedByPID(fmt.Sprintf("rmte-%s.pid", sessionID), pid)
-	removeFileIfOwnedByPID(filepath.Join(os.TempDir(), fmt.Sprintf("rmte-%s.pid", normalizeSessionID(sessionID))), pid)
+	normID := normalizeSessionID(sessionID)
+	if err := validateSessionID(normID); err != nil {
+		log.Printf("[Daemon] Refusing to remove PID file for invalid session ID %q: %v", sessionID, err)
+		return
+	}
+	removeFileIfOwnedByPID(fmt.Sprintf("rmte-%s.pid", normID), pid)
+	removeFileIfOwnedByPID(filepath.Join(os.TempDir(), fmt.Sprintf("rmte-%s.pid", normID)), pid)
 }
 
 func candidatePidPaths(target string) []string {
