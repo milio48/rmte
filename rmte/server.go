@@ -369,22 +369,22 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Start write queue before exposing conn in s.Viewers.
+		// Start write queue and enqueue auth_success BEFORE exposing conn in s.Viewers,
+		// so concurrent host broadcasts cannot arrive ahead of auth_success.
 		conn.startWriteQueue(relayWriteQueueDepth, relayWriteTimeout)
-		if s.Viewers[viewerID] == nil {
-			s.Viewers[viewerID] = make(map[string]relayConn)
-		}
-		s.Viewers[viewerID][connID] = conn
 		hostConnectedNow := s.Host != nil
-		s.Mutex.Unlock()
-		sessionAuthSucceeded(clientIP, normSessionID)
-
-		conn.WriteJSON(map[string]interface{}{
+		_ = conn.WriteJSON(map[string]interface{}{
 			"type":           "auth_success",
 			"viewer_id":      viewerID,
 			"conn_id":        connID,
 			"host_connected": hostConnectedNow,
 		})
+		if s.Viewers[viewerID] == nil {
+			s.Viewers[viewerID] = make(map[string]relayConn)
+		}
+		s.Viewers[viewerID][connID] = conn
+		s.Mutex.Unlock()
+		sessionAuthSucceeded(clientIP, normSessionID)
 		fmt.Printf("Viewer %s connected to session %s (Conn: %s, Protocol: %s)\n", viewerID, sessionID, connID, auth.ProtocolVersion)
 
 		defer func() {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1092,5 +1093,74 @@ func TestPollHostPreviewTeardownAndStaleProxyRejected(t *testing.T) {
 	case <-stallDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("runHostProxy stalled mid-auth did not exit promptly on ctx cancel")
+	}
+}
+
+func TestViewerAuthSuccessAlwaysPrecedesConcurrentHostBroadcasts(t *testing.T) {
+	resetPollTestGlobals(t)
+	_, wsURL := startPollTestMux(t, 20, false)
+
+	keys, err := deriveSessionKeys("pass-race-order", "vorder1")
+	if err != nil {
+		t.Fatalf("deriveSessionKeys: %v", err)
+	}
+	if err := installSessionKeys(keys); err != nil {
+		t.Fatalf("installSessionKeys: %v", err)
+	}
+
+	opts := HostOptions{
+		DialURL: wsURL,
+		Pass:    "pass-race-order",
+		Buffer:  16,
+	}
+	hostConn, _, err := dialAndAuthHostWS(opts, "vorder1", keys.authToken, "inst-ord1", 5*time.Second)
+	if err != nil {
+		t.Fatalf("dialAndAuthHostWS: %v", err)
+	}
+	defer func() { _ = hostConn.Close() }()
+
+	// Continuously broadcast host frames while viewers authenticate concurrently.
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				_ = hostConn.WriteJSON(map[string]interface{}{
+					"type":   "control",
+					"action": "ping_flood",
+				})
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	defer func() {
+		close(stopCh)
+		<-doneCh
+	}()
+
+	const numViewers = 12
+	errCh := make(chan error, numViewers)
+	var wg sync.WaitGroup
+	for i := 0; i < numViewers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			vCtl := newCtlChannel(getAESGCM(), "vorder1", false)
+			vConn, err := dialAndAuthViewer(wsURL, "vorder1", "pass-race-order", fmt.Sprintf("v-ord-%d", idx), "viewer", vCtl)
+			if err != nil {
+				errCh <- fmt.Errorf("viewer %d: %w", idx, err)
+				return
+			}
+			_ = vConn.Close()
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
 	}
 }
