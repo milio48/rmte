@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+npm/bin/*.js text eol=lf
+npm/install.js text eol=lf

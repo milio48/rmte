@@ -10,6 +10,10 @@ Repository: https://github.com/milio48/rmte
 
 ## 1. Installation
 
+### npm (Node.js 18+)
+- Global install: `npm install -g rmte` (downloads the matching pre-built binary from GitHub Releases and verifies SHA-256 against `checksums.txt`)
+- Ephemeral run: `npx rmte`
+
 ### Linux & macOS
 - Download to current directory: `curl -sSf https://rmte.biz.id/install.sh | sh`
 - Ephemeral run from `/tmp`: `curl -sSf https://rmte.biz.id/install.sh | sh -s run`

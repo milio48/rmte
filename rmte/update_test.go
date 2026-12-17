@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -167,5 +168,111 @@ a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e *rmte-windows-a
 	h4 := parseChecksumForAsset(sampleChecksums, "rmte-freebsd-amd64")
 	if h4 != "" {
 		t.Errorf("expected empty string for non-existent asset, got %q", h4)
+	}
+}
+
+func TestIsNpmInstallPath(t *testing.T) {
+	crossOSTests := []struct {
+		name            string
+		path            string
+		sep             rune
+		caseInsensitive bool
+		want            bool
+	}{
+		{
+			name: "unix bin path",
+			path: "/usr/local/lib/node_modules/rmte/bin/rmte",
+			sep:  '/',
+			want: true,
+		},
+		{
+			name: "unix vendor path",
+			path: "/usr/local/lib/node_modules/rmte/vendor/rmte",
+			sep:  '/',
+			want: true,
+		},
+		{
+			name: "unix local bin",
+			path: "/home/x/.local/bin/rmte",
+			sep:  '/',
+			want: false,
+		},
+		{
+			name: "unix non-rmte package in node_modules",
+			path: "node_modules/rmte-tools/bin/rmte",
+			sep:  '/',
+			want: false,
+		},
+		{
+			name: "unix package dir without inner binary",
+			path: "/usr/local/lib/node_modules/rmte/",
+			sep:  '/',
+			want: false,
+		},
+		{
+			name:            "windows npm bin path",
+			path:            `C:\Users\x\AppData\Roaming\npm\node_modules\rmte\bin\rmte.exe`,
+			sep:             '\\',
+			caseInsensitive: true,
+			want:            true,
+		},
+		{
+			name:            "windows uppercase segments",
+			path:            `C:\Users\x\AppData\Roaming\npm\NODE_MODULES\RMTE\vendor\rmte.exe`,
+			sep:             '\\',
+			caseInsensitive: true,
+			want:            true,
+		},
+		{
+			name:            "windows non-rmte package in node_modules",
+			path:            `C:\Users\x\AppData\Roaming\npm\node_modules\rmte-tools\bin\rmte.exe`,
+			sep:             '\\',
+			caseInsensitive: true,
+			want:            false,
+		},
+		{
+			name: "empty path",
+			path: "",
+			sep:  '/',
+			want: false,
+		},
+	}
+
+	for _, tc := range crossOSTests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasNpmPackagePathSegments(tc.path, tc.sep, tc.caseInsensitive); got != tc.want {
+				t.Errorf("hasNpmPackagePathSegments(%q, %q, %v) = %v; want %v", tc.path, tc.sep, tc.caseInsensitive, got, tc.want)
+			}
+		})
+	}
+
+	root := t.TempDir()
+	osTests := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{
+			name: "current os node_modules/rmte/vendor",
+			path: filepath.Join(root, "node_modules", "rmte", "vendor", "rmte"),
+			want: true,
+		},
+		{
+			name: "current os node_modules/rmte-tools",
+			path: filepath.Join(root, "node_modules", "rmte-tools", "bin", "rmte"),
+			want: false,
+		},
+		{
+			name: "current os standalone bin",
+			path: filepath.Join(root, "bin", "rmte"),
+			want: false,
+		},
+	}
+	for _, tc := range osTests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isNpmInstallPath(tc.path); got != tc.want {
+				t.Errorf("isNpmInstallPath(%q) = %v; want %v", tc.path, got, tc.want)
+			}
+		})
 	}
 }

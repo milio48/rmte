@@ -1,0 +1,48 @@
+{
+  "name": "rmte",
+  "version": "0.9.1",
+  "description": "Zero-config, E2EE remote terminal sharing, lightweight Web IDE, and AI MCP gateway",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/milio48/rmte.git"
+  },
+  "homepage": "https://rmte.biz.id",
+  "bugs": {
+    "url": "https://github.com/milio48/rmte/issues"
+  },
+  "keywords": [
+    "rmte",
+    "remote-terminal",
+    "ssh",
+    "e2ee",
+    "web-ide",
+    "mcp",
+    "cli",
+    "terminal-sharing"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "bin": {
+    "rmte": "bin/rmte.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "files": [
+    "bin/rmte.js",
+    "install.js",
+    "README.md",
+    "LICENSE"
+  ]
+}

@@ -10,4 +10,6 @@ rmte-*.json
 rmte-*.tmp
 rmte-*.bak
 .kilo/
-
+npm/vendor/
+npm/*.tgz
+

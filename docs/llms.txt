@@ -8,6 +8,7 @@ RMTE connects a host machine to browsers, CLI TUI clients, headless automation (
 
 ## Install
 
+- npm (Node.js 18+): `npm install -g rmte` (or `npx rmte`; downloads matching GitHub Release binary and verifies SHA-256 against `checksums.txt`)
 - Linux / macOS: `curl -sSf https://rmte.biz.id/install.sh | sh -s install` (or `| sh -s run` for ephemeral run)
 - Windows (PowerShell): `& ([scriptblock]::Create((irm https://rmte.biz.id/install.ps1))) install`
 - Releases: https://github.com/milio48/rmte/releases

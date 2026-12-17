@@ -150,3 +150,46 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Publishes the npm wrapper (`npm/`) after the GitHub Release and checksums.txt are live.
+  # First publish uses granular `NPM_TOKEN` (must enable "Bypass two-factor authentication").
+  # Trusted Publisher configs expire after 2 days if unused, so configure OIDC on npmjs.com
+  # right before the next release tag (allowing direct `npm publish`), add `id-token: write`,
+  # drop NODE_AUTH_TOKEN completely (provenance is automatic on public repos), then revoke the token.
+  npm:
+    name: Publish to npm
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: NPM_TOKEN
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Sync npm package version with tag
+        working-directory: ./npm
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = process.argv[1];
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          ' "$VERSION"
+
+      - name: Publish to npm
+        working-directory: ./npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm pack --dry-run
+          npm publish --access public

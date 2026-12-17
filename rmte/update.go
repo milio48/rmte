@@ -81,6 +81,12 @@ func cmdUpdate() {
 		fatalf("Error resolving symlink: %v", err)
 	}
 
+	if isNpmInstallPath(exePath) {
+		fmt.Println("rmte was installed via npm. Update with:")
+		fmt.Println("  npm update -g rmte")
+		return
+	}
+
 	fmt.Printf("Current version: v%s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("Checking for updates from https://github.com/%s ...\n", githubRepo)
 
@@ -196,6 +202,32 @@ func cmdUpdate() {
 	if *restart || *r {
 		restartActiveSession(exePath)
 	}
+}
+
+func isNpmInstallPath(exePath string) bool {
+	return hasNpmPackagePathSegments(exePath, os.PathSeparator, runtime.GOOS == "windows")
+}
+
+func hasNpmPackagePathSegments(exePath string, sep rune, caseInsensitive bool) bool {
+	if exePath == "" {
+		return false
+	}
+	parts := strings.Split(exePath, string(sep))
+	for i := 0; i+2 < len(parts); i++ {
+		if parts[i+2] == "" {
+			continue
+		}
+		matchNM := parts[i] == "node_modules"
+		matchPkg := parts[i+1] == "rmte"
+		if caseInsensitive {
+			matchNM = strings.EqualFold(parts[i], "node_modules")
+			matchPkg = strings.EqualFold(parts[i+1], "rmte")
+		}
+		if matchNM && matchPkg {
+			return true
+		}
+	}
+	return false
 }
 
 func fetchLatestRelease() (*githubRelease, error) {
